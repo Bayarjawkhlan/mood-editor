@@ -1,6 +1,5 @@
 import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
-import { javascript } from '@codemirror/lang-javascript'
 import {
   bracketMatching,
   foldGutter,
@@ -35,6 +34,7 @@ import { languageFeatures, languageKeymap } from './language/extensions.tsx'
 import { toOffset, uriFromPath } from './language/protocol.ts'
 import type { DefinitionTarget } from './language/types.ts'
 import { closePeek, showPeek } from './peek.ts'
+import { syntaxFor } from './syntax.ts'
 import { applyTypography } from './theme.ts'
 
 const outside = Annotation.define<boolean>()
@@ -77,7 +77,7 @@ const view = new EditorView({
       crosshairCursor(),
       highlightActiveLine(),
       highlightSelectionMatches(),
-      language.of(javascript({ typescript: true, jsx: true })),
+      language.of([]),
       features.of(completionFeatures({ path: '', project: '', documents: () => [] })),
       languageKeymap,
       keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]),
@@ -172,7 +172,12 @@ function onOpened(result: OpenResult): void {
   if (result.mode === 'single-file') {
     opened = null
     setClient(null)
-    view.dispatch({ effects: features.reconfigure(completionFeatures({ path: '', project: '', documents: () => [] })) })
+    view.dispatch({
+      effects: [
+        ...(result.languageId ? [language.reconfigure(syntaxFor(result.languageId))] : []),
+        features.reconfigure(completionFeatures({ path: '', project: '', documents: () => [] }))
+      ]
+    })
     showSingleFile(result.reason, result.candidates, {
       search: (query) => bridge.search(query),
       choose: (path) => {
@@ -187,8 +192,6 @@ function onOpened(result: OpenResult): void {
   opened = result
   hideBar('single-file')
   servers.clear()
-  const typescript = result.languageId.startsWith('typescript')
-  const jsx = result.languageId.endsWith('react')
   setClient({
     path: result.path,
     root: result.root,
@@ -198,7 +201,7 @@ function onOpened(result: OpenResult): void {
   })
   view.dispatch({
     effects: [
-      language.reconfigure(javascript({ typescript, jsx })),
+      language.reconfigure(syntaxFor(result.languageId)),
       features.reconfigure([
         languageFeatures(result.path, reveal),
         completionFeatures({ path: result.path, project: result.root, documents: () => [] })
@@ -227,7 +230,7 @@ function askTrust(): void {
     hideBar('trust')
     void bridge.answerTrust(allow).catch((error: unknown) => console.warn('mood-editor: trust failed', error))
   }
-  showBar('trust', 'Allow this repo to run its own tools (TypeScript, ESLint, formatters)?', [
+  showBar('trust', "Allow this repo to run its own tools (TypeScript, ESLint, formatters, the project's Python)?", [
     { label: 'Allow', run: () => answer(true), primary: true },
     { label: 'Not now', run: () => answer(false) }
   ])
@@ -262,7 +265,8 @@ function renderStatus(): void {
     return
   }
   const parts = [...servers].map(([server, { state }]) => `${server}: ${state}`)
-  const trust = opened.trust === 'allow' ? '' : ' · global TypeScript (repo not trusted)'
+  const fallback = opened.languageId === 'python' ? 'global Python' : 'global TypeScript'
+  const trust = opened.trust === 'allow' ? '' : ` · ${fallback} (repo not trusted)`
   status.textContent = (parts.join(' · ') || opened.server) + trust
   const worst = [...servers.values()].find((entry) => entry.state === 'failed' || entry.state === 'missing')
   status.dataset.state = worst?.state ?? servers.get(opened.server)?.state ?? 'starting'

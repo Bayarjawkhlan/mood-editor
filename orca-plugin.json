@@ -18,6 +18,13 @@
         "extensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
         "entry": "editor/index.html",
         "frame": "isolated"
+      },
+      {
+        "id": "python",
+        "title": "Mood Editor",
+        "extensions": [".py", ".pyi"],
+        "entry": "editor/index.html",
+        "frame": "isolated"
       }
     ],
     "hooks": [{ "event": "editor.save.before" }],
@@ -39,7 +46,7 @@
       {
         "key": "formatOnSave",
         "title": "Format on save",
-        "description": "With the project's oxfmt, Biome or Prettier in a trusted repo, else the language server.",
+        "description": "Python with Ruff. TypeScript with the project's oxfmt, Biome or Prettier in a trusted repo, else the language server.",
         "type": "boolean",
         "default": true
       },

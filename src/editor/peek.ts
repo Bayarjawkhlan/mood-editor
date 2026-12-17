@@ -1,9 +1,10 @@
-import { javascript } from '@codemirror/lang-javascript'
 import { syntaxHighlighting } from '@codemirror/language'
 import { EditorState } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers } from '@codemirror/view'
 import { classHighlighter } from '@lezer/highlight'
 import type { NavigateResult } from '../protocol.ts'
+import { languageIdOf } from './language/protocol.ts'
+import { syntaxFor } from './syntax.ts'
 
 type Peek = Extract<NavigateResult, { opened: 'peek' }>
 
@@ -16,7 +17,7 @@ export function closePeek(): void {
 }
 
 // Orca opens tabs only for files inside a workspace; a definition elsewhere (the global
-// TypeScript's lib files, say) shows here, read-only, over the editor.
+// TypeScript's lib files or pyright's typeshed stubs, say) shows here, read-only, over the editor.
 export function showPeek(peek: Peek, onClose: () => void): void {
   closePeek()
   const dom = document.createElement('div')
@@ -45,7 +46,6 @@ export function showPeek(peek: Peek, onClose: () => void): void {
   dom.append(header, body)
   document.getElementById('editor')?.append(dom)
 
-  const typescript = /\.[mc]?tsx?$/.test(peek.path)
   const view = new EditorView({
     parent: body,
     state: EditorState.create({
@@ -54,7 +54,7 @@ export function showPeek(peek: Peek, onClose: () => void): void {
         EditorState.readOnly.of(true),
         lineNumbers({ formatNumber: (line) => String(line + peek.firstLine) }),
         syntaxHighlighting(classHighlighter),
-        javascript({ typescript, jsx: /x$/.test(peek.path) }),
+        syntaxFor(languageIdOf(peek.path)),
         keymap.of([{ key: 'Escape', run: () => (done(), true) }])
       ]
     })
