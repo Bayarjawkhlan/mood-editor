@@ -1,8 +1,14 @@
-import { autocompletion, closeBrackets, closeBracketsKeymap, completionKeymap } from '@codemirror/autocomplete'
+import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import { javascript } from '@codemirror/lang-javascript'
-import { bracketMatching, foldGutter, foldKeymap, indentOnInput, syntaxHighlighting } from '@codemirror/language'
-import { type Diagnostic, lintGutter, lintKeymap, setDiagnostics } from '@codemirror/lint'
+import {
+  bracketMatching,
+  foldGutter,
+  foldKeymap,
+  indentOnInput,
+  indentUnit,
+  syntaxHighlighting
+} from '@codemirror/language'
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { Annotation, Compartment, EditorState, type Text, type Transaction } from '@codemirror/state'
 import {
@@ -18,18 +24,35 @@ import {
   rectangularSelection
 } from '@codemirror/view'
 import { classHighlighter } from '@lezer/highlight'
-import type { DiagnosticItem, OpenResult, Position, TextChange } from '../protocol.ts'
+import type { TextEdit } from '../diff.ts'
+import { merge3 } from '../merge.ts'
+import type { OpenResult, Position, Range, ServerFeatures, ServerState, TextChange } from '../protocol.ts'
+import { hideBar, showBar, showSingleFile } from './bars.ts'
 import { Bridge } from './bridge.ts'
+import { mapStoredDiagnostics, setClient, setDiagnostics } from './language/client.ts'
+import { completionFeatures } from './language/completion-extension.tsx'
+import { languageFeatures, languageKeymap } from './language/extensions.tsx'
+import { toOffset, uriFromPath } from './language/protocol.ts'
+import type { DefinitionTarget } from './language/types.ts'
+import { closePeek, showPeek } from './peek.ts'
 import { applyTypography } from './theme.ts'
 
 const outside = Annotation.define<boolean>()
 const language = new Compartment()
+const features = new Compartment()
+const readOnly = new Compartment()
 
-const session = await orca.document!.session<string>()
+// Orca waits 1 s for the flush before a save; formatting gets most of it.
+const FORMAT_BUDGET_MS = 800
+
+const session = await orca.document!.session<string>({ merge: merge3 })
 const lineBreak = session.value.includes('\r\n') ? '\r\n' : '\n'
 
 const status = document.getElementById('status') as HTMLElement
-const notice = document.getElementById('notice') as HTMLElement
+
+const servers = new Map<string, { state: ServerState; detail?: string }>()
+let serverFeatures: ServerFeatures | null = null
+let opened: Extract<OpenResult, { mode: 'language' }> | null = null
 
 const view = new EditorView({
   parent: document.getElementById('editor') as HTMLElement,
@@ -37,7 +60,7 @@ const view = new EditorView({
     doc: session.value,
     extensions: [
       EditorState.lineSeparator.of(lineBreak),
-      EditorState.readOnly.of(session.readOnly),
+      readOnly.of(EditorState.readOnly.of(session.readOnly)),
       lineNumbers(),
       highlightActiveLineGutter(),
       highlightSpecialChars(),
@@ -50,27 +73,19 @@ const view = new EditorView({
       syntaxHighlighting(classHighlighter),
       bracketMatching(),
       closeBrackets(),
-      autocompletion(),
       rectangularSelection(),
       crosshairCursor(),
       highlightActiveLine(),
       highlightSelectionMatches(),
-      lintGutter(),
       language.of(javascript({ typescript: true, jsx: true })),
-      keymap.of([
-        ...closeBracketsKeymap,
-        ...defaultKeymap,
-        ...searchKeymap,
-        ...historyKeymap,
-        ...foldKeymap,
-        ...completionKeymap,
-        ...lintKeymap,
-        indentWithTab
-      ]),
+      features.of(completionFeatures({ path: '', project: '', documents: () => [] })),
+      languageKeymap,
+      keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) {
           return
         }
+        mapStoredDiagnostics(update.changes)
         const fromOutside = update.transactions.some((tr) => tr.annotation(outside))
         if (!fromOutside) {
           session.change(update.state.sliceDoc())
@@ -87,11 +102,27 @@ const view = new EditorView({
 
 const bridge = new Bridge(() => view.state.sliceDoc(), {
   opened: onOpened,
-  diagnostics: (items) => view.dispatch(setDiagnostics(view.state, toDiagnostics(view.state.doc, items))),
-  status: (server, state, detail) => {
-    status.textContent = `${server}: ${state}`
-    status.title = detail ?? ''
-    status.dataset.state = state
+  diagnostics: (items) => setDiagnostics(items),
+  status: (server, state, detail, next) => {
+    servers.set(server, { state, ...(detail ? { detail } : {}) })
+    if (next) {
+      serverFeatures = next
+    } else if (server === opened?.server && state !== 'ready') {
+      serverFeatures = null
+    }
+    renderStatus()
+  },
+  reveal: (range) => revealRange(range),
+  trusted: (trust) => {
+    if (opened) {
+      opened = { ...opened, trust }
+    }
+    if (trust === 'ask') {
+      askTrust()
+    } else {
+      hideBar('trust')
+    }
+    renderStatus()
   }
 })
 
@@ -107,29 +138,146 @@ session.onReplace((value) => {
   })
 })
 
+// The session answers editor.flush itself; this handler runs beside it and Orca waits for both,
+// so the formatted text is what gets saved.
+orca.on('editor.flush', async () => {
+  if (!opened || view.state.readOnly || session.readOnly) {
+    return
+  }
+  const before = view.state.doc
+  const unit = view.state.facet(indentUnit)
+  const tabs = unit.includes('\t')
+  const edits = await bridge
+    .format({ tabSize: tabs ? view.state.tabSize : unit.length, insertSpaces: !tabs }, FORMAT_BUDGET_MS)
+    .catch((error: unknown) => {
+      console.warn('mood-editor: format failed', error)
+      return [] as TextEdit[]
+    })
+  // Typing during the request moved the text on; those edits no longer fit it.
+  if (edits.length === 0 || view.state.doc !== before) {
+    return
+  }
+  view.dispatch({ changes: toChanges(before, edits), userEvent: 'format' })
+  await session.flush()
+})
+
 applyTypography()
 view.focus()
-void bridge.open().catch((error: unknown) => {
+void bridge.connect().catch((error: unknown) => {
   status.textContent = 'mood-editor: worker unavailable'
   console.warn('mood-editor: open failed', error)
 })
 
 function onOpened(result: OpenResult): void {
   if (result.mode === 'single-file') {
-    const why =
-      result.reason === 'tie'
-        ? `The same text is in ${result.candidates.length} files, so mood-editor can't tell which one this is.`
-        : "mood-editor can't find this file in a local workspace."
-    notice.textContent = `Language features off. ${why}`
-    notice.hidden = false
+    opened = null
+    setClient(null)
+    view.dispatch({ effects: features.reconfigure(completionFeatures({ path: '', project: '', documents: () => [] })) })
+    showSingleFile(result.reason, result.candidates, {
+      search: (query) => bridge.search(query),
+      choose: (path) => {
+        hideBar('single-file')
+        void bridge.choose(path).catch((error: unknown) => console.warn('mood-editor: open failed', error))
+      }
+    })
     status.textContent = 'single-file mode'
+    status.dataset.state = 'single-file'
     return
   }
-  notice.hidden = true
+  opened = result
+  hideBar('single-file')
+  servers.clear()
   const typescript = result.languageId.startsWith('typescript')
   const jsx = result.languageId.endsWith('react')
-  view.dispatch({ effects: language.reconfigure(javascript({ typescript, jsx })) })
-  status.title = result.path
+  setClient({
+    path: result.path,
+    root: result.root,
+    doc: () => view.state.doc,
+    request: (method, params, signal) => bridge.request(method, params, signal),
+    features: () => serverFeatures
+  })
+  view.dispatch({
+    effects: [
+      language.reconfigure(javascript({ typescript, jsx })),
+      features.reconfigure([
+        languageFeatures(result.path, reveal),
+        completionFeatures({ path: result.path, project: result.root, documents: () => [] })
+      ]),
+      readOnly.reconfigure(EditorState.readOnly.of(session.readOnly || result.readOnly))
+    ]
+  })
+  if (result.readOnly) {
+    showBar('read-only', 'Read-only: an installed package or a file outside the workspace.')
+  } else {
+    hideBar('read-only')
+  }
+  if (result.trust === 'ask') {
+    askTrust()
+  } else {
+    hideBar('trust')
+  }
+  if (result.reveal) {
+    revealRange(result.reveal)
+  }
+  renderStatus()
+}
+
+function askTrust(): void {
+  const answer = (allow: boolean) => {
+    hideBar('trust')
+    void bridge.answerTrust(allow).catch((error: unknown) => console.warn('mood-editor: trust failed', error))
+  }
+  showBar('trust', 'Allow this repo to run its own tools (TypeScript, ESLint, formatters)?', [
+    { label: 'Allow', run: () => answer(true), primary: true },
+    { label: 'Not now', run: () => answer(false) }
+  ])
+}
+
+function reveal(target: DefinitionTarget): void {
+  void bridge
+    .navigate(uriFromPath(target.path), target.range)
+    .then((result) => {
+      if (result?.opened === 'peek') {
+        showPeek(result, () => view.focus())
+      }
+    })
+    .catch((error: unknown) => console.warn('mood-editor: could not open the definition', error))
+}
+
+function revealRange(range: Range): void {
+  closePeek()
+  const doc = view.state.doc
+  const from = toOffset(doc, range.start)
+  const to = Math.max(from, toOffset(doc, range.end))
+  view.dispatch({
+    selection: { anchor: from, head: to },
+    effects: EditorView.scrollIntoView(from, { y: 'center' }),
+    userEvent: 'select.definition'
+  })
+  view.focus()
+}
+
+function renderStatus(): void {
+  if (!opened) {
+    return
+  }
+  const parts = [...servers].map(([server, { state }]) => `${server}: ${state}`)
+  const trust = opened.trust === 'allow' ? '' : ' · global TypeScript (repo not trusted)'
+  status.textContent = (parts.join(' · ') || opened.server) + trust
+  const worst = [...servers.values()].find((entry) => entry.state === 'failed' || entry.state === 'missing')
+  status.dataset.state = worst?.state ?? servers.get(opened.server)?.state ?? 'starting'
+  status.title = [opened.path, ...[...servers.values()].flatMap((entry) => (entry.detail ? [entry.detail] : []))].join('\n')
+}
+
+// Server edits are all against the text the request saw; CodeMirror maps the cursor through them.
+function toChanges(doc: Text, edits: TextEdit[]) {
+  return edits
+    .map((edit) => {
+      const from = toOffset(doc, edit.range.start)
+      const to = Math.max(from, toOffset(doc, edit.range.end))
+      return { from, to, insert: edit.newText.replace(/\r\n/g, '\n') }
+    })
+    .sort((a, b) => a.from - b.from)
 }
 
 // LSP counts positions within a line, so CRLF files need no offset fix-up here.
@@ -148,25 +296,6 @@ function lspChanges(tr: Transaction): TextChange[] {
 function lspPosition(doc: Text, offset: number): Position {
   const line = doc.lineAt(offset)
   return { line: line.number - 1, character: offset - line.from }
-}
-
-function toDiagnostics(doc: Text, items: DiagnosticItem[]): Diagnostic[] {
-  const offset = (position: Position) => {
-    const lineNumber = Math.min(position.line + 1, doc.lines)
-    const line = doc.line(lineNumber)
-    return Math.min(line.from + position.character, line.to)
-  }
-  return items.map((item) => {
-    const from = offset(item.range.start)
-    const to = Math.max(from, offset(item.range.end))
-    return {
-      from,
-      to,
-      severity: item.severity === 'hint' ? 'hint' : item.severity,
-      message: item.message,
-      source: item.code ? `${item.source ?? ''} ${item.code}`.trim() : item.source
-    }
-  })
 }
 
 function minimalReplace(before: string, after: string): { from: number; to: number; insert: string } {

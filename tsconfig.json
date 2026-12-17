@@ -3,7 +3,9 @@
   "compilerOptions": {
     "types": ["orca", "orca-host", "orca-frame", "orca-worker", "orca-services", "orca-testing", "node"],
     "typeRoots": ["./.orca/types", "./node_modules/@types"],
-    "preserveSymlinks": false
+    "preserveSymlinks": false,
+    "jsxImportSource": "react",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"]
   },
   "include": ["src", "tests"]
 }
