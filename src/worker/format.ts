@@ -2,13 +2,16 @@ import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import { type TextEdit, textEdits } from '../diff.ts'
+import { ruffBinary } from './lsp/servers.ts'
 import { foldersBetween } from './roots.ts'
 
-export type ProjectFormatter = { kind: 'oxfmt' | 'biome' | 'prettier'; bin: string; cwd: string }
+export type ProjectFormatter = { kind: 'oxfmt' | 'biome' | 'prettier' | 'ruff'; bin: string; cwd: string }
+
+const PYTHON_EXTENSIONS = ['.py', '.pyi']
 
 const SCRIPT_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']
 
-const CONFIGS: { kind: ProjectFormatter['kind']; files: string[]; extensions: string[] }[] = [
+const CONFIGS: { kind: Exclude<ProjectFormatter['kind'], 'ruff'>; files: string[]; extensions: string[] }[] = [
   {
     kind: 'oxfmt',
     files: ['.oxfmtrc.json', '.oxfmtrc.jsonc', 'oxfmt.config.ts', 'oxfmt.config.mts', 'oxfmt.config.js', 'oxfmt.config.mjs'],
@@ -59,7 +62,7 @@ export function projectFormatter(root: string, file: string): ProjectFormatter |
   return null
 }
 
-function configured(dir: string, kind: ProjectFormatter['kind'], files: string[]): boolean {
+function configured(dir: string, kind: Exclude<ProjectFormatter['kind'], 'ruff'>, files: string[]): boolean {
   if (kind === 'prettier' && packageHasPrettier(join(dir, 'package.json'))) {
     return true
   }
@@ -109,6 +112,8 @@ export function formatterArgs(formatter: ProjectFormatter, file: string): string
       return ['format', `--stdin-file-path=${file}`]
     case 'prettier':
       return ['--stdin-filepath', file]
+    case 'ruff':
+      return ['format', '--stdin-filename', file, '-']
   }
 }
 
@@ -151,6 +156,7 @@ export function runFormatter(
 }
 
 export type FormatRequest = {
+  workspaceRoot: string
   root: string
   file: string
   text: string
@@ -164,9 +170,9 @@ export type FormatRequest = {
 export type FormatResult = { edits: TextEdit[]; by: string } | { edits: []; skipped: string }
 
 // One formatter for Mood tabs and the save hook, so both give the same output. A project's own
-// formatter is the repo's code, so it runs only in a trusted repo.
+// formatter is the repo's code, so it runs only in a trusted repo; ruff runs none, so it always may.
 export async function formatText(request: FormatRequest): Promise<FormatResult> {
-  const formatter = request.trusted ? projectFormatter(request.root, request.file) : null
+  const formatter = chooseFormatter(request)
   if (formatter) {
     const formatted = await runFormatter(formatter, request.file, request.text, {
       path: request.path,
@@ -179,6 +185,14 @@ export async function formatText(request: FormatRequest): Promise<FormatResult> 
   }
   const edits = await request.lsp()
   return { edits: edits ?? [], by: 'language server' }
+}
+
+function chooseFormatter(request: FormatRequest): ProjectFormatter | null {
+  if (PYTHON_EXTENSIONS.includes(extname(request.file))) {
+    const bin = ruffBinary(request)
+    return bin ? { kind: 'ruff', bin, cwd: request.root } : null
+  }
+  return request.trusted ? projectFormatter(request.root, request.file) : null
 }
 
 // The hook gets no editor settings, so it reads the file's own indentation.

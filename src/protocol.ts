@@ -34,7 +34,7 @@ export type OpenResult =
       synced: boolean
       reveal?: Range
     }
-  | { mode: 'single-file'; reason: SingleFileReason; candidates: string[] }
+  | { mode: 'single-file'; reason: SingleFileReason; candidates: string[]; languageId?: string }
 
 export type SingleFileReason = 'tie' | 'not-found' | 'search-limit' | 'no-server' | 'too-large' | 'not-local'
 
@@ -65,7 +65,7 @@ export type LspMethod =
 declare module 'orca' {
   interface PluginRequests {
     open: {
-      input: { hash: string; bytes: number; languageHint: string; path?: string }
+      input: { hash: string; bytes: number; path?: string }
       output: OpenResult
     }
     change: {

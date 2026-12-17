@@ -1,16 +1,16 @@
-import type { OrcaWorkerApi } from 'orca/worker'
+import type { OrcaWorkerApi, PanelCaller } from 'orca/worker'
 import { readFile, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { type TextEdit, applyEdits } from '../diff.ts'
 import { contentHash } from '../hash.ts'
-import type { LspMethod, NavigateResult, OpenResult, Range } from '../protocol.ts'
+import type { LspMethod, NavigateResult, OpenResult, Range, SingleFileReason } from '../protocol.ts'
 import { assertFits, capCompletions, typedPrefix } from './answers.ts'
 import { toolPath, withExtraPath } from './env.ts'
 import { detectIndent, formatText } from './format.ts'
 import { NavigationIntents } from './intents.ts'
 import { locate, sameContent } from './locate.ts'
-import { extensionsForHint, mainServerFor } from './lsp/servers.ts'
+import { extensionsForEditor, languageForEditor, mainServerFor } from './lsp/servers.ts'
 import { Registry } from './registry.ts'
 import { TrustStore, trustKey } from './trust.ts'
 import { type LocalWorkspace, isReadOnlyPath, localWorkspaces, searchFiles, workspaceOf } from './workspaces.ts'
@@ -69,7 +69,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   const openFile = async (
-    panel: string,
+    panel: PanelCaller,
     file: string,
     workspaces: LocalWorkspace[],
     hash: string,
@@ -77,16 +77,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   ): Promise<OpenResult> => {
     const match = mainServerFor(file)
     if (!match) {
-      return { mode: 'single-file', reason: 'no-server', candidates: [] }
+      return singleFile(panel, 'no-server')
     }
     const workspace = workspaceOf(file, workspaces)
     if (!workspace) {
-      return { mode: 'single-file', reason: 'not-local', candidates: [] }
+      return singleFile(panel, 'not-local')
     }
     const root = match.def.root(workspace.path, file)
     const key = trustKey(root)
     const answer = await trust.get(key)
-    const opened = await current.open(panel, {
+    const opened = await current.open(panel.id, {
       def: match.def,
       languageId: match.languageId,
       workspaceRoot: workspace.path,
@@ -109,34 +109,34 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('open', async ({ hash, bytes, languageHint, path: known }, { panel }): Promise<OpenResult> => {
+  orca.panels.handle('open', async ({ hash, bytes, path: known }, { panel }): Promise<OpenResult> => {
     if (bytes > MAX_FILE_BYTES) {
-      return { mode: 'single-file', reason: 'too-large', candidates: [] }
+      return singleFile(panel, 'too-large')
     }
     const started = Date.now()
     const { workspaces } = await localWorkspaces(orca)
     if (known && (await isFile(known)) && workspaceOf(known, workspaces)) {
-      return openFile(panel.id, known, workspaces, hash, undefined)
+      return openFile(panel, known, workspaces, hash, undefined)
     }
     for (const intent of intents.pending()) {
       if ((await sameContent(intent.path, { hash, bytes })) && intents.take(intent)) {
         log(`open: claimed the navigation intent for ${intent.path}`)
-        return openFile(panel.id, intent.path, workspaces, hash, intent.range)
+        return openFile(panel, intent.path, workspaces, hash, intent.range)
       }
     }
     const outcome = await locate(
-      { hash, bytes, extensions: extensionsForHint(languageHint) },
+      { hash, bytes, extensions: extensionsForEditor(panel.contributionId) },
       workspaces.map((workspace) => workspace.path),
       { maxEntries: LOCATE_MAX_ENTRIES, deadline: started + LOCATE_BUDGET_MS }
     )
-    log(`locate: ${outcome.kind} in ${Date.now() - started} ms`)
+    log(`locate (${panel.contributionId}): ${outcome.kind} in ${Date.now() - started} ms`)
     if (outcome.kind === 'tie') {
-      return { mode: 'single-file', reason: 'tie', candidates: outcome.candidates }
+      return singleFile(panel, 'tie', outcome.candidates)
     }
     if (outcome.kind === 'none') {
-      return { mode: 'single-file', reason: outcome.truncated ? 'search-limit' : 'not-found', candidates: [] }
+      return singleFile(panel, outcome.truncated ? 'search-limit' : 'not-found')
     }
-    return openFile(panel.id, outcome.path, workspaces, hash, undefined)
+    return openFile(panel, outcome.path, workspaces, hash, undefined)
   })
 
   orca.panels.handle('change', ({ fileId, changes, length }) => {
@@ -201,13 +201,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { opened: 'tab' }
   })
 
-  orca.panels.handle('search', async ({ query }) => {
+  orca.panels.handle('search', async ({ query }, { panel }) => {
     const { workspaces } = await localWorkspaces(orca)
     const focused = workspaces[0]
     if (!focused) {
       return { root: null, paths: [], truncated: false }
     }
-    const found = await searchFiles(focused.path, query, extensionsForHint('typescript'), {
+    const found = await searchFiles(focused.path, query, extensionsForEditor(panel.contributionId), {
       maxResults: 50,
       maxEntries: 50_000,
       deadline: Date.now() + 1000
@@ -241,6 +241,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     try {
       return await formatText({
+        workspaceRoot: info.workspaceRoot,
         root: info.root,
         file: info.path,
         text: info.text,
@@ -280,6 +281,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const trusted = (await trust.get(trustKey(root))) === 'allow'
       const remaining = () => Math.max(100, HOOK_FORMAT_MS - (Date.now() - started))
       const result = await formatText({
+        workspaceRoot: workspace.path,
         root,
         file: absolute,
         text: event.text,
@@ -337,6 +339,11 @@ export function deactivate(): void {
     clearInterval(sweeper)
   }
   registry?.stopAll()
+}
+
+function singleFile(panel: PanelCaller, reason: SingleFileReason, candidates: string[] = []): OpenResult {
+  const languageId = languageForEditor(panel.contributionId)
+  return { mode: 'single-file', reason, candidates, ...(languageId ? { languageId } : {}) }
 }
 
 function filePathOf(uri: string): string | null {

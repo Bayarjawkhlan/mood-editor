@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { projectTypescript, typescriptRoot } from '../src/worker/roots.ts'
+import { projectTypescript, pythonRoot, pythonVenv, sitePackages, typescriptRoot } from '../src/worker/roots.ts'
 
 function tree(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), 'mood-roots-'))
@@ -41,4 +41,47 @@ test('the nearest project typescript wins', () => {
     'apps/web/src/main.ts': ''
   })
   assert.equal(projectTypescript(root, join(root, 'apps/web/src/main.ts')), join(root, 'apps/web/node_modules/typescript/lib'))
+})
+
+const UV_WORKSPACE = '[project]\nname = "mono"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+
+test('a uv workspace gets one Python root for every member', () => {
+  const root = tree({
+    'pyproject.toml': UV_WORKSPACE,
+    'packages/core/pyproject.toml': '[project]\nname = "core"\n',
+    'packages/core/src/core/a.py': ''
+  })
+  assert.equal(pythonRoot(root, join(root, 'packages/core/src/core/a.py')), root)
+})
+
+test('without a uv workspace the nearest Python project marker is the root', () => {
+  const root = tree({
+    'services/api/pyproject.toml': '[project]\nname = "api"\n',
+    'services/api/app/main.py': '',
+    'scripts/pyrightconfig.json': '{}',
+    'scripts/tool.py': '',
+    'loose/x.py': ''
+  })
+  assert.equal(pythonRoot(root, join(root, 'services/api/app/main.py')), join(root, 'services/api'))
+  assert.equal(pythonRoot(root, join(root, 'scripts/tool.py')), join(root, 'scripts'))
+  assert.equal(pythonRoot(root, join(root, 'loose/x.py')), root)
+})
+
+test('a file in a virtualenv belongs to the project around it', () => {
+  const root = tree({
+    'pyproject.toml': '[project]\nname = "app"\n',
+    '.venv/pyvenv.cfg': 'home = /usr/bin\n',
+    '.venv/bin/python': '',
+    '.venv/lib/python3.13/site-packages/pkg/pyproject.toml': '',
+    '.venv/lib/python3.13/site-packages/pkg/__init__.py': ''
+  })
+  assert.equal(pythonRoot(root, join(root, '.venv/lib/python3.13/site-packages/pkg/__init__.py')), root)
+  assert.equal(pythonVenv(root, root), join(root, '.venv'))
+  assert.deepEqual(sitePackages(join(root, '.venv')), [join(root, '.venv/lib/python3.13/site-packages')])
+})
+
+test('a member without its own venv uses the one above it', () => {
+  const root = tree({ '.venv/bin/python': '', 'packages/core/pyproject.toml': '' })
+  assert.equal(pythonVenv(root, join(root, 'packages/core')), join(root, '.venv'))
+  assert.equal(pythonVenv(join(root, 'packages'), join(root, 'packages/core')), null)
 })

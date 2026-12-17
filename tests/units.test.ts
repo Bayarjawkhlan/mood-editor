@@ -178,6 +178,15 @@ test('node_modules, TypeScript libs and files outside workspaces are read-only',
   assert.equal(isReadOnlyPath('/elsewhere/a.ts', undefined), true)
 })
 
+test('virtualenvs, site-packages and the Python stdlib are read-only', () => {
+  const workspace = { id: 'w', path: '/w' }
+  assert.equal(isReadOnlyPath('/w/app/main.py', workspace), false)
+  assert.equal(isReadOnlyPath('/w/.venv/lib/python3.13/site-packages/idna/core.py', workspace), true)
+  assert.equal(isReadOnlyPath('/w/env/lib/python3.12/site-packages/x.py', workspace), true)
+  assert.equal(isReadOnlyPath('/w/.local/share/uv/python/cpython-3.13/lib/python3.13/os.py', workspace), true)
+  assert.equal(isReadOnlyPath('/w/lib/pythonic.py', workspace), false)
+})
+
 test('path search prefers the file name, then any order of the letters', () => {
   assert.ok((matchScore('src/user-service.ts', 'service') ?? 1e9) < (matchScore('service/index.ts', 'service') ?? 1e9))
   assert.notEqual(matchScore('apps/api/src/main.ts', 'apimain'), null)

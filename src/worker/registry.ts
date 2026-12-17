@@ -254,7 +254,15 @@ export class Registry {
 
   fileInfo(
     fileId: string
-  ): { path: string; root: string; text: string; trusted: boolean; formatting: boolean; languageId: string } | null {
+  ): {
+    path: string
+    workspaceRoot: string
+    root: string
+    text: string
+    trusted: boolean
+    formatting: boolean
+    languageId: string
+  } | null {
     const doc = this.docOf(fileId)
     if (!doc) {
       return null
@@ -262,6 +270,7 @@ export class Registry {
     const main = doc.servers[0]
     return {
       path: doc.path,
+      workspaceRoot: doc.workspaceRoot,
       root: main.context.root,
       text: doc.text,
       trusted: doc.trusted,

@@ -43,7 +43,7 @@ test('a type error in a located file comes back as a diagnostic', async () => {
   const worker = await mountWorker(main, { host })
   try {
     const bytes = Buffer.from(text)
-    const opened = await worker.request('open', { hash: contentHash(bytes), bytes: bytes.length, languageHint: 'typescript' })
+    const opened = await worker.request('open', { hash: contentHash(bytes), bytes: bytes.length })
     assert.equal(opened.mode, 'language')
     if (opened.mode !== 'language') return
     assert.equal(opened.path, join(root, 'src/bad.ts'))

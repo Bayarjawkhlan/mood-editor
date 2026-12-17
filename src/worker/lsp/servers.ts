@@ -1,8 +1,8 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { accessSync, constants, existsSync, readFileSync, realpathSync } from 'node:fs'
 import { dirname, extname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { findExecutable } from '../env.ts'
-import { foldersBetween, projectTypescript, typescriptRoot } from '../roots.ts'
+import { foldersBetween, projectTypescript, pythonRoot, pythonVenv, sitePackages, typescriptRoot } from '../roots.ts'
 
 export type ServerContext = { workspaceRoot: string; root: string; file: string; path: string; trusted: boolean }
 
@@ -164,7 +164,93 @@ const oxlint: ServerDef = {
   settings: () => ({})
 }
 
-export const SERVERS: ServerDef[] = [typescript, eslint, oxlint]
+const PYTHON_LANGUAGES: Record<string, string> = { '.py': 'python', '.pyi': 'python' }
+
+const PYRIGHT_INSTALL = 'npm i -g pyright'
+
+// The project's interpreter is the uv venv's; pyright runs it to read sys.path, so it is used
+// only in a trusted repo. An untrusted one gets the venv's site-packages as plain search paths.
+const pyright: ServerDef = {
+  id: 'pyright',
+  name: 'pyright',
+  role: 'main',
+  needsTrust: false,
+  install: PYRIGHT_INSTALL,
+  extensions: PYTHON_LANGUAGES,
+  root: pythonRoot,
+  applies: () => true,
+  command({ path }) {
+    const command = findExecutable('pyright-langserver', path)
+    return command
+      ? { command, args: ['--stdio'] }
+      : { missing: `pyright-langserver is not on PATH. Install it with: ${PYRIGHT_INSTALL}` }
+  },
+  initializationOptions: () => ({}),
+  settings({ workspaceRoot, root, trusted }) {
+    const venv = pythonVenv(workspaceRoot, root)
+    return {
+      python: {
+        ...(venv && trusted ? { pythonPath: join(venv, 'bin/python') } : {}),
+        analysis: {
+          autoSearchPaths: true,
+          useLibraryCodeForTypes: true,
+          diagnosticMode: 'openFilesOnly',
+          ...(venv && !trusted ? { extraPaths: sitePackages(venv) } : {})
+        }
+      }
+    }
+  }
+}
+
+const RUFF_INSTALL = 'uv tool install ruff'
+
+const ruff: ServerDef = {
+  id: 'ruff',
+  name: 'Ruff',
+  role: 'linter',
+  // Ruff reads its config but runs no project code; untrusted, it also skips the uv backend.
+  needsTrust: false,
+  install: RUFF_INSTALL,
+  extensions: PYTHON_LANGUAGES,
+  root: pythonRoot,
+  applies: () => true,
+  command(context) {
+    const command = ruffBinary(context)
+    if (!command) {
+      return { missing: `ruff is not on PATH. Install it with: ${RUFF_INSTALL}` }
+    }
+    return { command, args: context.trusted ? ['server'] : ['server', '--untrusted-workspace'] }
+  },
+  initializationOptions: () => ({}),
+  settings: () => ({})
+}
+
+// The project's own ruff in a trusted repo, so its version matches the config; else PATH's.
+export function ruffBinary(context: { workspaceRoot: string; root: string; trusted: boolean; path: string }): string | null {
+  const venv = context.trusted ? pythonVenv(context.workspaceRoot, context.root) : null
+  if (venv && isExecutable(join(venv, 'bin/ruff'))) {
+    return join(venv, 'bin/ruff')
+  }
+  return findExecutable('ruff', context.path)
+}
+
+export const SERVERS: ServerDef[] = [typescript, eslint, oxlint, pyright, ruff]
+
+// customEditors ids in orca-plugin.json: which files a tab of each may hold, and the language it
+// highlights before its file is known.
+const EDITORS: Record<string, { server: ServerDef; languageId: string }> = {
+  typescript: { server: typescript, languageId: 'typescriptreact' },
+  python: { server: pyright, languageId: 'python' }
+}
+
+export function extensionsForEditor(editor: string): Set<string> {
+  const defs = EDITORS[editor] ? [EDITORS[editor].server] : SERVERS.filter((def) => def.role === 'main')
+  return new Set(defs.flatMap((def) => Object.keys(def.extensions)))
+}
+
+export function languageForEditor(editor: string): string | undefined {
+  return EDITORS[editor]?.languageId
+}
 
 export function mainServerFor(file: string): { def: ServerDef; languageId: string } | null {
   const extension = extname(file)
@@ -184,9 +270,13 @@ export function lintersFor(context: ServerContext): ServerDef[] {
   )
 }
 
-export function extensionsForHint(hint: string): Set<string> {
-  const def = SERVERS.find((server) => server.id === hint) ?? typescript
-  return new Set(Object.keys(def.extensions))
+function isExecutable(file: string): boolean {
+  try {
+    accessSync(file, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function packageHasKey(packageJson: string, key: string): boolean {

@@ -184,7 +184,7 @@ export class Bridge {
     }
     const result = await orca.plugin.request(
       'open',
-      { hash: contentHash(bytes), bytes: bytes.length, languageHint: 'typescript', ...(this.path ? { path: this.path } : {}) },
+      { hash: contentHash(bytes), bytes: bytes.length, ...(this.path ? { path: this.path } : {}) },
       { timeoutMs: 20_000 }
     )
     this.pending = []

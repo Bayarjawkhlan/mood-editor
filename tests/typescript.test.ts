@@ -53,7 +53,7 @@ function hostFor(root: string, extra: { storage?: Record<string, never> | Record
 
 function query(text: string, path?: string) {
   const bytes = Buffer.from(text)
-  return { hash: contentHash(bytes), bytes: bytes.length, languageHint: 'typescript', ...(path ? { path } : {}) }
+  return { hash: contentHash(bytes), bytes: bytes.length, ...(path ? { path } : {}) }
 }
 
 type Opened = { mode: 'language'; fileId: string; path: string; root: string; readOnly: boolean; trust: string; reveal?: unknown }

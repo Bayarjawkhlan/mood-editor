@@ -31,13 +31,20 @@ export function isInside(file: string, folder: string): boolean {
   return file === folder || file.startsWith(folder.endsWith(sep) ? folder : folder + sep)
 }
 
-// Installed packages and TypeScript's own declarations are not the person's code to edit.
+const INSTALLED_DIRS = new Set(['node_modules', 'site-packages', '.venv'])
+
+// Installed packages, virtualenvs, Python's stdlib and TypeScript's own declarations are not the
+// person's code to edit.
 export function isReadOnlyPath(file: string, workspace: LocalWorkspace | undefined): boolean {
   if (!workspace) {
     return true
   }
   const parts = relative(workspace.path, file).split(sep)
-  return parts.includes('node_modules') || /(^|\/)typescript\/lib\/lib\.[^/]*\.d\.ts$/.test(file)
+  return (
+    parts.some((part) => INSTALLED_DIRS.has(part)) ||
+    /(^|\/)typescript\/lib\/lib\.[^/]*\.d\.ts$/.test(file) ||
+    /\/lib\/python\d+(\.\d+)?t?\//.test(file)
+  )
 }
 
 export async function searchFiles(
