@@ -3,17 +3,20 @@
 An Orca plugin that gives Orca a real code editor: errors and warnings on each line, hover,
 go to definition, completion and format on save, through the language servers on your machine.
 
-**Status:** Phase 1 (TypeScript and JavaScript). See `docs/mood-editor-plan-review-design.md`
+**Status:** Phase 2 (TypeScript, JavaScript and Python with uv). See `docs/mood-editor-plan-review-design.md`
 for the design decisions.
 
 ## What a Mood tab does
 
 - Errors and warnings from TypeScript, plus ESLint or oxlint when the project uses them.
+- Python errors from pyright (wrong imports, type errors) and Ruff's lint warnings.
 - Hover cards, signature help, and completion with auto-imports.
 - Cmd+Click or F12 goes to a definition. A file in the same workspace opens in its own tab at the
-  definition; a file outside it (a global TypeScript lib, for example) opens in a read-only peek.
-  Files in `node_modules`, TypeScript's `lib.*.d.ts` and files outside the workspace open read-only.
-- Format on save, with the project's oxfmt, Biome or Prettier, or the language server.
+  definition; a file outside it (a global TypeScript lib or pyright's typeshed stubs, for example)
+  opens in a read-only peek. Files in `node_modules`, `.venv`, `site-packages`, Python's stdlib,
+  TypeScript's `lib.*.d.ts` and files outside the workspace open read-only.
+- Format on save: Python with `ruff format`; TypeScript with the project's oxfmt, Biome or
+  Prettier, or the language server.
 - When the file changes on disk while you type, both sets of changes are merged line by line;
   where they touch the same lines, your typing wins.
 
@@ -28,20 +31,28 @@ single-file mode.
 
 The worker starts one language server per server root and language. For TypeScript the root is
 the topmost folder with `pnpm-workspace.yaml`, a `tsconfig.json` or `package.json` workspaces,
-so a monorepo gets one server. A crashed server restarts after 1 s, 5 s and 30 s, then gives up
+so a monorepo gets one server. For Python it is the uv workspace root (a `pyproject.toml` with
+`[tool.uv.workspace]`), else the nearest `pyproject.toml`, `pyrightconfig.json` or `setup.py`.
+A crashed server restarts after 1 s, 5 s and 30 s, then gives up
 and says so in the status line.
 
 ## Trust
 
 A repository's own tools run code from that repository, so the first Mood tab in a repo asks
-"Allow this repo to run its own tools (TypeScript, ESLint, formatters)?". The answer is stored
-per repository (git worktrees of one repo share it). Until you allow it, the tab uses the global
-TypeScript only, with no ESLint, oxlint or project formatter. Run **Mood Editor: Ask again
+"Allow this repo to run its own tools?". The answer is stored per repository (git worktrees of
+one repo share it). Until you allow it, the tab uses the global TypeScript only, with no ESLint,
+oxlint or project formatter. For Python, pyright gets `python.pythonPath` set to the project's
+`.venv/bin/python` (and so runs it to read `sys.path`) only once you allow it; before that it reads
+the venv's `site-packages` as plain search paths, and Ruff runs from PATH with
+`--untrusted-workspace`. Run **Mood Editor: Ask again
 which repos may run their own tools** to be asked again.
 
 ## Format on save
 
-The formatter comes from the config file nearest the file: `.oxfmtrc.json` or `oxfmt.config.*` for oxfmt,
+Python files format with `ruff format`: the project's `.venv/bin/ruff` in a trusted repo, else
+`ruff` from PATH, with the project's Ruff config either way.
+
+For TypeScript, the formatter comes from the config file nearest the file: `.oxfmtrc.json` or `oxfmt.config.*` for oxfmt,
 `biome.json(c)` for Biome, a Prettier config (or `prettier` in `package.json`) for Prettier. The
 binary must be in the project's `node_modules/.bin`. With no config, the language server formats.
 Mood tabs format when Orca saves them; other editors' saves are formatted through the
@@ -70,6 +81,8 @@ a login shell, so the worker adds nvm's default Node, `~/Library/pnpm/bin`, `~/.
 | ESLint | `npm i -g vscode-langservers-extracted` (the project brings `eslint`) |
 | oxlint | the project's `oxlint`, or `npm i -g oxlint` |
 | Formatters | the project's own `oxfmt`, `@biomejs/biome` or `prettier` |
+| Python | `npm i -g pyright` (pyright-langserver), with the project's `.venv` from `uv sync` |
+| Ruff | `uv tool install ruff`, or the project's own `ruff` in `.venv` |
 
 `typescript@6` is the fallback when a project has no `typescript` of its own; TypeScript 7 ships
 no `tsserver.js`.
