@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "mood-editor",
   "name": "Mood Editor",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A code editor with language servers: errors on each line, hover, go to definition, completion and format on save.",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.257"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -19,9 +19,44 @@
         "entry": "editor/index.html",
         "frame": "isolated"
       }
+    ],
+    "hooks": [{ "event": "editor.save.before" }],
+    "events": [{ "on": "workspace.removed" }],
+    "commands": [
+      { "id": "restartServers", "title": "Mood Editor: Restart language servers" },
+      { "id": "resetTrust", "title": "Mood Editor: Ask again which repos may run their own tools" }
+    ],
+    "settings": [
+      {
+        "key": "serverCap",
+        "title": "Language servers running at once",
+        "description": "When a new one would pass this, the one used least recently stops.",
+        "type": "integer",
+        "default": 6,
+        "minimum": 1,
+        "maximum": 32
+      },
+      {
+        "key": "formatOnSave",
+        "title": "Format on save",
+        "description": "With the project's oxfmt, Biome or Prettier in a trusted repo, else the language server.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "extraPath",
+        "title": "Extra PATH entries",
+        "description": "Folders searched first for language servers and tools, separated by colons.",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/bin:/opt/tools/bin"
+      }
     ]
   },
   "capabilities": [
-    { "kind": "workspace:read" }
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" }
   ]
 }

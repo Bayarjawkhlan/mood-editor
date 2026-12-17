@@ -94,7 +94,7 @@ async function searchWorkspace(
   return { matches, truncated: false }
 }
 
-async function sameContent(file: string, query: LocateQuery): Promise<boolean> {
+export async function sameContent(file: string, query: { hash: string; bytes: number }): Promise<boolean> {
   try {
     if ((await stat(file)).size !== query.bytes) {
       return false

@@ -31,15 +31,48 @@ export class LspConnection {
     child.stdin.on('error', (error) => this.fail(error))
   }
 
-  request<T = unknown>(method: string, params: unknown): Promise<T> {
+  request<T = unknown>(method: string, params: unknown, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
     if (this.closed) {
       return Promise.reject(new Error('language server is not running'))
     }
+    if (options.signal?.aborted) {
+      return Promise.reject(new Error(`${method}: cancelled`))
+    }
     const id = this.nextId++
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, method })
+      const done = () => {
+        clearTimeout(timer)
+        options.signal?.removeEventListener('abort', abort)
+      }
+      const giveUp = (error: Error) => {
+        if (this.pending.delete(id)) {
+          this.notify('$/cancelRequest', { id })
+          done()
+          reject(error)
+        }
+      }
+      const abort = () => giveUp(new Error(`${method}: cancelled`))
+      const timer = options.timeoutMs
+        ? setTimeout(() => giveUp(new Error(`${method}: no answer in ${options.timeoutMs} ms`)), options.timeoutMs)
+        : undefined
+      options.signal?.addEventListener('abort', abort)
+      this.pending.set(id, {
+        resolve: (value) => {
+          done()
+          resolve(value as T)
+        },
+        reject: (error) => {
+          done()
+          reject(error)
+        },
+        method
+      })
       this.write({ jsonrpc: '2.0', id, method, params })
     })
+  }
+
+  get running(): boolean {
+    return !this.closed
   }
 
   notify(method: string, params: unknown): void {
@@ -78,7 +111,7 @@ export class LspConnection {
     }
     this.pending.delete(message.id)
     if (message.error) {
-      pending.reject(new Error(`${pending.method}: ${message.error.message}`))
+      pending.reject(Object.assign(new Error(`${pending.method}: ${message.error.message}`), { code: message.error.code }))
     } else {
       pending.resolve(message.result ?? null)
     }

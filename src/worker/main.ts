@@ -1,14 +1,43 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { sep } from 'node:path'
-import type { OpenResult } from '../protocol.ts'
-import { toolPath } from './env.ts'
-import { locate } from './locate.ts'
-import { extensionsForHint, serverFor } from './lsp/servers.ts'
+import { readFile, stat } from 'node:fs/promises'
+import { isAbsolute, join, relative } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { type TextEdit, applyEdits } from '../diff.ts'
+import { contentHash } from '../hash.ts'
+import type { LspMethod, NavigateResult, OpenResult, Range } from '../protocol.ts'
+import { assertFits, capCompletions, typedPrefix } from './answers.ts'
+import { toolPath, withExtraPath } from './env.ts'
+import { detectIndent, formatText } from './format.ts'
+import { NavigationIntents } from './intents.ts'
+import { locate, sameContent } from './locate.ts'
+import { extensionsForHint, mainServerFor } from './lsp/servers.ts'
 import { Registry } from './registry.ts'
+import { TrustStore, trustKey } from './trust.ts'
+import { type LocalWorkspace, isReadOnlyPath, localWorkspaces, searchFiles, workspaceOf } from './workspaces.ts'
 
 const LOCATE_BUDGET_MS = 1500
 const LOCATE_MAX_ENTRIES = 200_000
 const SWEEP_MS = 30_000
+export const MAX_FILE_BYTES = 2 * 1024 * 1024
+
+// Orca waits 1 s for a Mood tab's flush; the frame gives the request 800 ms of it.
+const TAB_FORMAT_MS = 700
+// A save hook past 2 s is skipped; host calls come out of the same budget.
+const HOOK_FORMAT_MS = 1600
+
+const PEEK_LINES_BEFORE = 200
+const PEEK_LINES_AFTER = 800
+const PEEK_MAX_BYTES = 256 * 1024
+
+const LSP_METHODS = new Set<LspMethod>([
+  'textDocument/hover',
+  'textDocument/definition',
+  'textDocument/completion',
+  'textDocument/signatureHelp',
+  'completionItem/resolve'
+])
+
+type Settings = { serverCap: number; formatOnSave: boolean; extraPath: string }
 
 let registry: Registry | null = null
 let sweeper: ReturnType<typeof setInterval> | null = null
@@ -16,27 +45,85 @@ let sweeper: ReturnType<typeof setInterval> | null = null
 type Upload = { parts: string[]; received: number }
 
 export default function activate(orca: OrcaWorkerApi): void {
-  const path = toolPath()
+  const settings: Settings = { serverCap: 6, formatOnSave: true, extraPath: '' }
+  let path = toolPath()
   const log = (message: string) => orca.log(message)
   const current = new Registry({
     path,
     log,
-    maxServers: 6,
+    maxServers: settings.serverCap,
     fileTimeoutMs: 3 * 60_000,
     serverIdleMs: 10 * 60_000,
     post: {
       diagnostics: (panel, fileId, items) => orca.panels.post('diagnostics', { fileId, items }, { panel }),
-      status: (panel, fileId, server, state, detail) =>
-        orca.panels.post('status', { fileId, server, state, ...(detail ? { detail } : {}) }, { panel })
+      status: (panel, fileId, status) => orca.panels.post('status', { fileId, ...status }, { panel })
     }
   })
   registry = current
   sweeper = setInterval(() => current.sweep(), SWEEP_MS)
   const uploads = new Map<string, Upload>()
+  const intents = new NavigationIntents()
+  const trust = new TrustStore({
+    get: (key) => orca.storage.get(key),
+    set: (key, value) => orca.storage.set(key, value)
+  })
 
-  orca.panels.handle('open', async ({ hash, bytes, languageHint }, { panel }): Promise<OpenResult> => {
+  const openFile = async (
+    panel: string,
+    file: string,
+    workspaces: LocalWorkspace[],
+    hash: string,
+    reveal: Range | undefined
+  ): Promise<OpenResult> => {
+    const match = mainServerFor(file)
+    if (!match) {
+      return { mode: 'single-file', reason: 'no-server', candidates: [] }
+    }
+    const workspace = workspaceOf(file, workspaces)
+    if (!workspace) {
+      return { mode: 'single-file', reason: 'not-local', candidates: [] }
+    }
+    const root = match.def.root(workspace.path, file)
+    const key = trustKey(root)
+    const answer = await trust.get(key)
+    const opened = await current.open(panel, {
+      def: match.def,
+      languageId: match.languageId,
+      workspaceRoot: workspace.path,
+      path: file,
+      trusted: answer === 'allow',
+      trustKey: key
+    })
+    return {
+      mode: 'language',
+      fileId: opened.fileId,
+      path: file,
+      root: opened.root,
+      server: match.def.name,
+      languageId: match.languageId,
+      readOnly: isReadOnlyPath(file, workspace),
+      trust: answer ?? 'ask',
+      trustKey: key,
+      synced: contentHash(Buffer.from(opened.text)) === hash,
+      ...(reveal ? { reveal } : {})
+    }
+  }
+
+  orca.panels.handle('open', async ({ hash, bytes, languageHint, path: known }, { panel }): Promise<OpenResult> => {
+    if (bytes > MAX_FILE_BYTES) {
+      return { mode: 'single-file', reason: 'too-large', candidates: [] }
+    }
     const started = Date.now()
-    const workspaces = await localWorkspaces(orca)
+    const { workspaces } = await localWorkspaces(orca)
+    if (known && (await isFile(known)) && workspaceOf(known, workspaces)) {
+      return openFile(panel.id, known, workspaces, hash, undefined)
+    }
+    for (const intent of intents.pending()) {
+      if ((await sameContent(intent.path, { hash, bytes })) && intents.take(intent)) {
+        log(`open: claimed the navigation intent for ${intent.path}`)
+        return openFile(panel.id, intent.path, workspaces, hash, intent.range)
+      }
+    }
     const outcome = await locate(
       { hash, bytes, extensions: extensionsForHint(languageHint) },
       workspaces.map((workspace) => workspace.path),
@@ -49,21 +136,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (outcome.kind === 'none') {
       return { mode: 'single-file', reason: outcome.truncated ? 'search-limit' : 'not-found', candidates: [] }
     }
-    const file = outcome.path
-    const match = serverFor(file)
-    if (!match) {
-      return { mode: 'single-file', reason: 'no-server', candidates: [] }
-    }
-    const workspaceRoot = workspaceOf(file, workspaces) ?? file
-    const opened = await current.open(panel.id, match.def, workspaceRoot, file, match.languageId)
-    return {
-      mode: 'language',
-      fileId: opened.fileId,
-      path: file,
-      root: opened.root,
-      server: match.def.name,
-      languageId: match.languageId
-    }
+    return openFile(panel.id, outcome.path, workspaces, hash, undefined)
   })
 
   orca.panels.handle('change', ({ fileId, changes, length }) => {
@@ -96,6 +169,166 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('ping', ({ fileIds }) => ({ ok: true as const, unknown: current.ping(fileIds) }))
 
+  orca.panels.handle('lsp', async ({ fileId, method, params }, { signal }) => {
+    if (!LSP_METHODS.has(method)) {
+      throw Object.assign(new Error(`${method} is not forwarded`), { code: 'invalid_params' })
+    }
+    const result = await current.request(fileId, method, params, signal)
+    if (method === 'textDocument/completion') {
+      const text = current.fileInfo(fileId)?.text ?? ''
+      const position = params.position as { line: number; character: number } | undefined
+      return capCompletions(result, position ? typedPrefix(text, position) : '') as never
+    }
+    assertFits(result)
+    return result as never
+  })
+
+  orca.panels.handle('navigate', async ({ uri, range }): Promise<NavigateResult> => {
+    const file = filePathOf(uri)
+    if (!file || !(await isFile(file))) {
+      throw Object.assign(new Error('only an existing file: URI can be opened'), { code: 'invalid_params' })
+    }
+    const { workspaces } = await localWorkspaces(orca)
+    const workspace = workspaceOf(file, workspaces)
+    if (!workspace) {
+      return peek(file, range)
+    }
+    intents.add(file, range)
+    for (const open of current.filesOf(file)) {
+      orca.panels.post('reveal', { fileId: open.fileId, range }, { panel: open.panel })
+    }
+    await orca.host.call('editor.open', { workspaceId: workspace.id, path: relative(workspace.path, file) })
+    return { opened: 'tab' }
+  })
+
+  orca.panels.handle('search', async ({ query }) => {
+    const { workspaces } = await localWorkspaces(orca)
+    const focused = workspaces[0]
+    if (!focused) {
+      return { root: null, paths: [], truncated: false }
+    }
+    const found = await searchFiles(focused.path, query, extensionsForHint('typescript'), {
+      maxResults: 50,
+      maxEntries: 50_000,
+      deadline: Date.now() + 1000
+    })
+    return { root: focused.path, ...found }
+  })
+
+  orca.panels.handle('trust', async ({ fileId, allow }) => {
+    const key = current.trustKeyOf(fileId)
+    if (!key) {
+      throw Object.assign(new Error('this file is not open'), { code: 'invalid_params' })
+    }
+    const answer = allow ? 'allow' : 'deny'
+    const previous = await trust.get(key)
+    await trust.set(key, answer)
+    if ((previous === 'allow') !== allow) {
+      current.retrust(key, allow)
+    }
+    log(`trust: ${answer} for ${key}`)
+    orca.panels.post('trusted', { trustKey: key, trust: answer })
+    return { ok: true as const }
+  })
+
+  orca.panels.handle('format', async ({ fileId, options }) => {
+    if (!settings.formatOnSave) {
+      return { edits: [] as [], skipped: 'format on save is off' }
+    }
+    const info = current.fileInfo(fileId)
+    if (!info) {
+      return { edits: [] as [], skipped: 'this file is not open' }
+    }
+    try {
+      return await formatText({
+        root: info.root,
+        file: info.path,
+        text: info.text,
+        trusted: info.trusted,
+        path,
+        timeoutMs: TAB_FORMAT_MS,
+        lsp: info.formatting
+          ? () => current.request(fileId, 'textDocument/formatting', { options }) as Promise<TextEdit[] | null>
+          : null
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`format: ${message}`)
+      return { edits: [] as [], skipped: message }
+    }
+  })
+
+  // Source tabs only: a Mood tab formats itself before it saves, so its paths pass through.
+  orca.hooks.on('editor.save.before', async (event, next) => {
+    const started = Date.now()
+    try {
+      if (!settings.formatOnSave) {
+        return
+      }
+      const { workspaces } = await localWorkspaces(orca)
+      const base = workspaces.find((workspace) => workspace.id === event.workspaceId)?.path
+      const absolute = isAbsolute(event.path) ? event.path : base ? join(base, event.path) : null
+      if (!absolute || current.isOpen(absolute)) {
+        return
+      }
+      const match = mainServerFor(absolute)
+      const workspace = workspaceOf(absolute, workspaces)
+      if (!match || !workspace || isReadOnlyPath(absolute, workspace)) {
+        return
+      }
+      const root = match.def.root(workspace.path, absolute)
+      const trusted = (await trust.get(trustKey(root))) === 'allow'
+      const remaining = () => Math.max(100, HOOK_FORMAT_MS - (Date.now() - started))
+      const result = await formatText({
+        root,
+        file: absolute,
+        text: event.text,
+        trusted,
+        path,
+        timeoutMs: remaining(),
+        lsp: () =>
+          current.formatUnopened(match.def, root, absolute, match.languageId, event.text, detectIndent(event.text), remaining())
+      })
+      if (result.edits.length === 0) {
+        return
+      }
+      log(`save hook: formatted ${absolute} with ${'by' in result ? result.by : 'nothing'}`)
+      return next({ ...event, text: applyEdits(event.text, result.edits) })
+    } catch (error) {
+      log(`save hook: ${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
+  })
+
+  orca.events.on('workspace.removed', ({ path: removed }) => current.stopUnder(removed))
+
+  orca.commands.register('restartServers', () => {
+    current.restartAll()
+    return 'Restarted the language servers.'
+  })
+
+  orca.commands.register('resetTrust', async () => {
+    await trust.clear()
+    for (const key of current.trustKeys()) {
+      current.retrust(key, false)
+      orca.panels.post('trusted', { trustKey: key, trust: 'ask' })
+    }
+    return 'Every repo will ask again before it runs its own tools.'
+  })
+
+  const loadSettings = async () => {
+    const all = (await orca.settings.get().catch(() => ({}))) as Record<string, unknown>
+    const cap = typeof all.serverCap === 'number' && all.serverCap >= 1 ? Math.floor(all.serverCap) : 6
+    settings.serverCap = cap
+    settings.formatOnSave = all.formatOnSave !== false
+    settings.extraPath = typeof all.extraPath === 'string' ? all.extraPath : ''
+    path = withExtraPath(toolPath(), settings.extraPath)
+    current.setMaxServers(cap)
+    current.setPath(path)
+  }
+  void loadSettings()
+  orca.settings.onDidChange(() => void loadSettings())
+
   log(`mood-editor worker started; PATH has ${path.split(':').length} folders`)
 }
 
@@ -106,27 +339,45 @@ export function deactivate(): void {
   registry?.stopAll()
 }
 
-type LocalWorkspace = { id: string; path: string }
-
-// Focused workspace first. readContext names it by the id Orca's UI uses, which can differ from
-// workspace.list's id, so fall back to matching the display name and branch.
-async function localWorkspaces(orca: OrcaWorkerApi): Promise<LocalWorkspace[]> {
-  const [list, context] = await Promise.all([
-    orca.host.call('workspace.list', {}),
-    orca.host.call('workspace.readContext', {}).catch(() => null)
-  ])
-  const local = list.workspaces.filter((workspace) => workspace.hostId === null || workspace.hostId === 'local')
-  const focused = context
-    ? local.find((workspace) => workspace.id === context.workspaceId) ??
-      local.find((workspace) => workspace.name === context.displayName && workspace.branch === context.branch)
-    : undefined
-  const ordered = focused ? [focused, ...local.filter((workspace) => workspace !== focused)] : local
-  return ordered.map((workspace) => ({ id: workspace.id, path: workspace.path }))
+function filePathOf(uri: string): string | null {
+  if (!uri.startsWith('file:')) {
+    return null
+  }
+  try {
+    return fileURLToPath(uri)
+  } catch {
+    return null
+  }
 }
 
-function workspaceOf(file: string, workspaces: LocalWorkspace[]): string | undefined {
-  return workspaces
-    .map((workspace) => workspace.path)
-    .filter((root) => file === root || file.startsWith(root.endsWith(sep) ? root : root + sep))
-    .sort((a, b) => b.length - a.length)[0]
+async function isFile(file: string): Promise<boolean> {
+  try {
+    return (await stat(file)).isFile()
+  } catch {
+    return false
+  }
+}
+
+// A slice around the target, numbered from `firstLine`, small enough for one answer.
+async function peek(file: string, range: Range): Promise<NavigateResult> {
+  const lines = (await readFile(file, 'utf8')).split('\n')
+  const firstLine = Math.max(0, range.start.line - PEEK_LINES_BEFORE)
+  const lastLine = Math.min(lines.length, range.start.line + PEEK_LINES_AFTER)
+  const kept: string[] = []
+  let bytes = 0
+  for (let line = firstLine; line < lastLine; line++) {
+    bytes += Buffer.byteLength(lines[line]) + 1
+    if (bytes > PEEK_MAX_BYTES) {
+      break
+    }
+    kept.push(lines[line])
+  }
+  return {
+    opened: 'peek',
+    path: file,
+    text: kept.join('\n'),
+    firstLine,
+    range,
+    truncated: firstLine > 0 || firstLine + kept.length < lines.length
+  }
 }

@@ -25,6 +25,18 @@ export function toolPath(env: NodeJS.ProcessEnv = process.env, home = homedir())
   return dirs.filter((dir): dir is string => !!dir && !seen.has(dir) && !!seen.add(dir)).join(delimiter)
 }
 
+// The extra PATH setting: entries split by `:`, commas or new lines, `~` for the home folder,
+// searched before everything else.
+export function withExtraPath(path: string, extra: string, home = homedir()): string {
+  const dirs = extra
+    .split(/[\n,:]+/)
+    .map((dir) => dir.trim())
+    .filter(Boolean)
+    .map((dir) => (dir === '~' ? home : dir.startsWith('~/') ? join(home, dir.slice(2)) : dir))
+  const seen = new Set<string>()
+  return [...dirs, ...path.split(delimiter)].filter((dir) => !!dir && !seen.has(dir) && !!seen.add(dir)).join(delimiter)
+}
+
 export function findExecutable(name: string, path: string): string | null {
   for (const dir of path.split(delimiter)) {
     if (!dir) {
