@@ -3,20 +3,60 @@
 An Orca plugin that gives Orca a real code editor: errors and warnings on each line, hover,
 go to definition, completion and format on save, through the language servers on your machine.
 
-**Status:** Phase 0 (TypeScript and JavaScript; errors and warnings only). See
-`docs/mood-editor-plan-review-design.md` for the design decisions.
+**Status:** Phase 1 (TypeScript and JavaScript). See `docs/mood-editor-plan-review-design.md`
+for the design decisions.
+
+## What a Mood tab does
+
+- Errors and warnings from TypeScript, plus ESLint or oxlint when the project uses them.
+- Hover cards, signature help, and completion with auto-imports.
+- Cmd+Click or F12 goes to a definition. A file in the same workspace opens in its own tab at the
+  definition; a file outside it (a global TypeScript lib, for example) opens in a read-only peek.
+  Files in `node_modules`, TypeScript's `lib.*.d.ts` and files outside the workspace open read-only.
+- Format on save, with the project's oxfmt, Biome or Prettier, or the language server.
+- When the file changes on disk while you type, both sets of changes are merged line by line;
+  where they touch the same lines, your typing wins.
 
 ## How it works
 
 The editor tab is CodeMirror 6 in an isolated frame. Orca never tells that frame which file it
 shows, so the plugin's worker finds the file by its content: the frame sends a hash and size, and
 the worker looks for the one file with that content, starting with the focused workspace. When it
-can't decide, the tab stays in single-file mode (highlighting only) and says why.
+can't decide, the tab stays in single-file mode (highlighting only), says why, and offers
+**Choose file…**; the choice sticks to the tab. Files over 2 MB or 50,000 lines stay in
+single-file mode.
 
 The worker starts one language server per server root and language. For TypeScript the root is
 the topmost folder with `pnpm-workspace.yaml`, a `tsconfig.json` or `package.json` workspaces,
-so a monorepo gets one server. At most 6 servers run at once; the least recently used one stops
-first.
+so a monorepo gets one server. A crashed server restarts after 1 s, 5 s and 30 s, then gives up
+and says so in the status line.
+
+## Trust
+
+A repository's own tools run code from that repository, so the first Mood tab in a repo asks
+"Allow this repo to run its own tools (TypeScript, ESLint, formatters)?". The answer is stored
+per repository (git worktrees of one repo share it). Until you allow it, the tab uses the global
+TypeScript only, with no ESLint, oxlint or project formatter. Run **Mood Editor: Ask again
+which repos may run their own tools** to be asked again.
+
+## Format on save
+
+The formatter comes from the config file nearest the file: `.oxfmtrc.json` or `oxfmt.config.*` for oxfmt,
+`biome.json(c)` for Biome, a Prettier config (or `prettier` in `package.json`) for Prettier. The
+binary must be in the project's `node_modules/.bin`. With no config, the language server formats.
+Mood tabs format when Orca saves them; other editors' saves are formatted through the
+`editor.save.before` hook when no Mood tab has the file open.
+
+## Settings and commands
+
+| Setting | Default | |
+| --- | --- | --- |
+| Server cap | 6 | Language servers running at once; the least recently used one stops first. |
+| Format on save | on | |
+| Extra PATH | empty | Folders searched before PATH, separated by `:`, commas or new lines. |
+
+Commands: **Mood Editor: Restart language servers**, **Mood Editor: Ask again which repos may
+run their own tools**.
 
 ## Toolchain
 
@@ -24,9 +64,12 @@ The plugin starts tools from PATH and never downloads them. Orca starts plugin w
 a login shell, so the worker adds nvm's default Node, `~/Library/pnpm/bin`, `~/.local/bin`,
 `~/.cargo/bin` and Homebrew to PATH itself.
 
-| Language | Install |
+| Tool | Install |
 | --- | --- |
 | TypeScript, JavaScript | `npm i -g typescript-language-server typescript@6` |
+| ESLint | `npm i -g vscode-langservers-extracted` (the project brings `eslint`) |
+| oxlint | the project's `oxlint`, or `npm i -g oxlint` |
+| Formatters | the project's own `oxfmt`, `@biomejs/biome` or `prettier` |
 
 `typescript@6` is the fallback when a project has no `typescript` of its own; TypeScript 7 ships
 no `tsserver.js`.
