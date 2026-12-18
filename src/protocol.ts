@@ -110,8 +110,14 @@ declare module 'orca' {
       input: { fileId: string; version: number; part: number; parts: number; text: string }
       output: { ok: true } | { reopen: true }
     }
+    // Whether the worker holds the same text as the tab, which then uploads it only if not.
+    sync: {
+      input: { fileId: string; hash: string; length: number }
+      output: { ok: true } | { resync: true } | { reopen: true }
+    }
     close: { input: { fileId: string }; output: { ok: true } }
-    ping: { input: { fileIds: string[] }; output: { ok: true; unknown: string[] } }
+    // `stopped`: the server cap stopped these tabs' server; they restart when the person types or clicks.
+    ping: { input: { fileIds: string[] }; output: { ok: true; unknown: string[]; stopped?: string[] } }
     lsp: {
       input: { fileId: string; method: LspMethod; params: { [key: string]: JsonValue } }
       output: JsonValue

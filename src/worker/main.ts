@@ -52,6 +52,10 @@ const PROBLEMS_POST_MS = 1000
 
 const STATUS_BAR_ID = 'servers'
 
+// The frame sends at most 8,000 UTF-16 units a part; a 2 MB file needs at most 263 parts.
+const UPLOAD_PART_MAX = 8192
+const UPLOAD_PARTS_MAX = Math.ceil(MAX_FILE_BYTES / 8000) + 1
+
 type Settings = { serverCap: number; formatOnSave: boolean; extraPath: string }
 
 let registry: Registry | null = null
@@ -89,7 +93,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   const targets = new NavigationTargets()
   sweeper = setInterval(() => {
     current.sweep()
-    targets.prune((fileId) => current.fileInfo(fileId) !== null)
+    targets.prune((fileId) => current.has(fileId))
+    for (const fileId of uploads.keys()) {
+      if (!current.has(fileId)) {
+        uploads.delete(fileId)
+      }
+    }
   }, SWEEP_MS)
   stopChanges = () => changeTimer && clearTimeout(changeTimer)
 
@@ -208,12 +217,30 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('upload', ({ fileId, part, parts, text }) => {
+    if (
+      !Number.isInteger(parts) ||
+      !Number.isInteger(part) ||
+      parts < 1 ||
+      parts > UPLOAD_PARTS_MAX ||
+      part < 0 ||
+      part >= parts ||
+      typeof text !== 'string' ||
+      text.length > UPLOAD_PART_MAX
+    ) {
+      throw Object.assign(new Error('upload parts must be whole numbers within the file size limit'), { code: 'invalid_params' })
+    }
+    if (!current.fileInfo(fileId)) {
+      uploads.delete(fileId)
+      return { reopen: true as const }
+    }
     const upload = part === 0 ? { parts: new Array<string>(parts), received: 0 } : uploads.get(fileId)
     if (!upload || upload.parts.length !== parts) {
       return { reopen: true as const }
     }
+    if (upload.parts[part] === undefined) {
+      upload.received++
+    }
     upload.parts[part] = text
-    upload.received++
     uploads.set(fileId, upload)
     if (upload.received < parts) {
       return { ok: true as const }
@@ -222,13 +249,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return current.replace(fileId, upload.parts.join('')) === 'unknown' ? { reopen: true as const } : { ok: true as const }
   })
 
+  orca.panels.handle('sync', ({ fileId, hash, length }) => {
+    const text = current.fileInfo(fileId)?.text
+    if (text === undefined) {
+      return { reopen: true as const }
+    }
+    return text.length === length && contentHash(Buffer.from(text)) === hash ? { ok: true as const } : { resync: true as const }
+  })
+
   orca.panels.handle('close', ({ fileId }) => {
     current.close(fileId)
+    uploads.delete(fileId)
     targets.forget(fileId)
     return { ok: true as const }
   })
 
-  orca.panels.handle('ping', ({ fileIds }) => ({ ok: true as const, unknown: current.ping(fileIds) }))
+  orca.panels.handle('ping', ({ fileIds }) => ({ ok: true as const, ...current.ping(fileIds) }))
 
   orca.panels.handle('lsp', async ({ fileId, method, params }, { signal }) => {
     if (!LSP_METHODS.has(method)) {
@@ -448,6 +484,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   void loadSettings()
   orca.settings.onDidChange(() => void loadSettings())
+
+  void refreshFocus()
+    .then(updateStatusBar)
+    .catch((error: Error) => log(`focus: ${error.message}`))
 
   log(`mood-editor worker started; PATH has ${path.split(':').length} folders`)
 }

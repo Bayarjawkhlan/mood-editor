@@ -154,6 +154,13 @@ const PROGRESS_POST_MS = 1000
 // An editor save writes the file once; a formatter or a git checkout can write it several times.
 const SAVE_SETTLE_MS = 300
 
+// Tabs ping every 20 s; one that missed two pings may be closed without having said so.
+const OPEN_FRESH_MS = 45_000
+
+const CAP_DETAIL = 'Stopped to stay under the server cap. Type or click here to start it again.'
+// Tabs whose server the cap stopped; they wait for the person instead of reopening on their own.
+const MAX_EVICTED = 1000
+
 export class Registry {
   private readonly servers = new Map<string, Server>()
   private readonly docs = new Map<string, Doc>()
@@ -161,6 +168,8 @@ export class Registry {
   private readonly pulls = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly watches = new Map<string, DirWatch>()
   private readonly saves = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly loading = new Map<string, Promise<Doc>>()
+  private readonly evicted = new Set<string>()
   // Every spawned process until it exits, including halted ones still shutting down.
   private readonly processes = new Map<number, { exited: Promise<void>; kill: (signal: NodeJS.Signals) => void }>()
   private nextFile = 1
@@ -178,34 +187,22 @@ export class Registry {
   async open(panel: string, spec: OpenSpec): Promise<{ fileId: string; root: string; text: string }> {
     const root = spec.def.root(spec.workspaceRoot, spec.path)
     const uri = pathToFileURL(spec.path).href
+    let doc = this.docs.get(uri)
+    // A second tab of the file while the first is still reading it shares its document.
+    for (let tries = 0; !doc && tries < 3; tries++) {
+      let loading = this.loading.get(uri)
+      if (!loading) {
+        loading = this.load(uri, spec).finally(() => this.loading.delete(uri))
+        this.loading.set(uri, loading)
+      }
+      const loaded = await loading
+      doc = this.docs.get(uri) === loaded ? loaded : undefined
+    }
+    if (!doc) {
+      throw Object.assign(new Error(`${spec.path} closed while it opened`), { code: 'unavailable' })
+    }
     const fileId = `f${this.nextFile++}`
     this.files.set(fileId, { fileId, panel, uri, lastPing: Date.now() })
-
-    let doc = this.docs.get(uri)
-    if (!doc) {
-      doc = {
-        uri,
-        path: spec.path,
-        languageId: spec.languageId,
-        version: 1,
-        text: await readFile(spec.path, 'utf8'),
-        workspaceRoot: spec.workspaceRoot,
-        main: spec.def,
-        trusted: spec.trusted,
-        trustKey: spec.trustKey,
-        servers: [],
-        opened: new Set(),
-        files: new Set(),
-        diagnostics: new Map(),
-        saveLinters: [],
-        lints: new Map(),
-        lintStatus: new Map(),
-        lintRun: 0,
-        postTimer: null
-      }
-      this.docs.set(uri, doc)
-      this.attach(doc)
-    }
     doc.files.add(fileId)
     for (const server of doc.servers) {
       server.lastUsed = Date.now()
@@ -219,6 +216,37 @@ export class Registry {
       this.options.post.diagnostics(panel, fileId, items)
     }
     return { fileId, root, text: doc.text }
+  }
+
+  private async load(uri: string, spec: OpenSpec): Promise<Doc> {
+    const text = await readFile(spec.path, 'utf8')
+    const existing = this.docs.get(uri)
+    if (existing) {
+      return existing
+    }
+    const doc: Doc = {
+      uri,
+      path: spec.path,
+      languageId: spec.languageId,
+      version: 1,
+      text,
+      workspaceRoot: spec.workspaceRoot,
+      main: spec.def,
+      trusted: spec.trusted,
+      trustKey: spec.trustKey,
+      servers: [],
+      opened: new Set(),
+      files: new Set(),
+      diagnostics: new Map(),
+      saveLinters: [],
+      lints: new Map(),
+      lintStatus: new Map(),
+      lintRun: 0,
+      postTimer: null
+    }
+    this.docs.set(uri, doc)
+    this.attach(doc)
+    return doc
   }
 
   change(fileId: string, changes: TextChange[], length: number): 'ok' | 'resync' | 'unknown' {
@@ -246,6 +274,7 @@ export class Registry {
   }
 
   close(fileId: string): void {
+    this.evicted.delete(fileId)
     const file = this.files.get(fileId)
     if (!file) {
       return
@@ -261,18 +290,22 @@ export class Registry {
     }
   }
 
-  ping(fileIds: string[]): string[] {
+  // `stopped`: tabs whose server the cap stopped, which wait for the person to type or click.
+  ping(fileIds: string[]): { unknown: string[]; stopped: string[] } {
     const unknown: string[] = []
+    const stopped: string[] = []
     const now = Date.now()
     for (const fileId of fileIds) {
       const file = this.files.get(fileId)
       if (file) {
         file.lastPing = now
+      } else if (this.evicted.has(fileId)) {
+        stopped.push(fileId)
       } else {
         unknown.push(fileId)
       }
     }
-    return unknown
+    return { unknown, stopped }
   }
 
   sweep(now = Date.now()): void {
@@ -451,12 +484,19 @@ export class Registry {
     }
   }
 
+  // Unlike the other lookups, this does not count as hearing from the tab.
+  has(fileId: string): boolean {
+    return this.files.has(fileId)
+  }
+
   textOf(path: string): string | null {
     return this.docs.get(pathToFileURL(path).href)?.text ?? null
   }
 
-  isOpen(path: string): boolean {
-    return this.docs.has(pathToFileURL(path).href)
+  // Open in a Mood tab that is still there: a tab closed without saying so stops pinging.
+  isOpen(path: string, now = Date.now()): boolean {
+    const doc = this.docs.get(pathToFileURL(path).href)
+    return [...(doc?.files ?? [])].some((fileId) => now - (this.files.get(fileId)?.lastPing ?? 0) <= OPEN_FRESH_MS)
   }
 
   filesOf(path: string): { fileId: string; panel: string }[] {
@@ -826,16 +866,34 @@ export class Registry {
     return server
   }
 
-  // The cap counts main servers with a process; a repo's linters stop with the files they lint.
-  // The one used least recently goes first, and its tabs reopen through ping's unknown list.
+  // The cap counts main servers that have or will have a process; a repo's linters stop with the
+  // files they lint. The one used least recently goes first. Its tabs don't reopen on their own,
+  // which would stop the next server in turn, but when the person types or clicks.
   private evictFor(key: string): void {
     const live = [...this.servers.values()].filter(
-      (server) => server.key !== key && server.def.role === 'main' && server.state !== 'missing' && server.state !== 'untrusted'
+      (server) =>
+        server.key !== key &&
+        server.def.role === 'main' &&
+        server.state !== 'missing' &&
+        server.state !== 'untrusted' &&
+        server.state !== 'failed'
     )
     while (live.length >= this.options.maxServers) {
       live.sort((a, b) => a.lastUsed - b.lastUsed)
       const victim = live.shift() as Server
       this.options.log(`server cap reached; stopping ${victim.def.id} at ${victim.context.root}`)
+      for (const uri of victim.docs) {
+        for (const fileId of this.docs.get(uri)?.files ?? []) {
+          this.evicted.add(fileId)
+        }
+      }
+      for (const oldest of this.evicted) {
+        if (this.evicted.size <= MAX_EVICTED) {
+          break
+        }
+        this.evicted.delete(oldest)
+      }
+      victim.detail = CAP_DETAIL
       this.stop(victim)
     }
   }
