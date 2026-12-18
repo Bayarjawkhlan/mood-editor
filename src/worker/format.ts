@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { type TextEdit, textEdits } from '../diff.ts'
 import { findExecutable, xcrunFind } from './env.ts'
@@ -13,6 +14,8 @@ export type ProjectFormatter = {
   edition?: string
   // swift-format's configuration as JSON, when the project has no .swift-format of its own.
   config?: string
+  // rustfmt's config file, named outright when rustfmt runs outside the repo.
+  configPath?: string
 }
 
 type ScriptFormatter = Exclude<ProjectFormatter['kind'], 'ruff' | 'rustfmt' | 'taplo' | 'ktfmt' | 'swift-format'>
@@ -132,7 +135,12 @@ export function formatterArgs(formatter: ProjectFormatter, file: string): string
     case 'ruff':
       return ['format', '--stdin-filename', file, '-']
     case 'rustfmt':
-      return ['--emit', 'stdout', ...(formatter.edition ? ['--edition', formatter.edition] : [])]
+      return [
+        '--emit',
+        'stdout',
+        ...(formatter.edition ? ['--edition', formatter.edition] : []),
+        ...(formatter.configPath ? ['--config-path', formatter.configPath] : [])
+      ]
     case 'taplo':
       return ['fmt', '-']
     // Kotlin's own style (4 spaces), which ktlint checks; .editorconfig can override it for both.
@@ -197,7 +205,7 @@ export type FormatResult = { edits: TextEdit[]; by: string } | { edits: []; skip
 
 // One formatter for Mood tabs and the save hook, so both give the same output. A project's own
 // formatter is the repo's code, so it runs only in a trusted repo; ruff, rustfmt, taplo, ktfmt
-// and swift-format run none, so they always may.
+// and swift-format run none, so they always may (rustfmt from outside an untrusted repo).
 export async function formatText(request: FormatRequest): Promise<FormatResult> {
   if (LOCKFILES.test(request.file)) {
     return { edits: [], skipped: 'a lockfile is left as its package manager wrote it' }
@@ -226,8 +234,17 @@ function chooseFormatter(request: FormatRequest): ProjectFormatter | null {
   // Both read their config from the folder they run in, upwards, as they do on the command line.
   if (extension === '.rs') {
     const bin = findExecutable('rustfmt', request.path)
+    if (!bin) {
+      return null
+    }
     const edition = cargoEdition(request.file, request.workspaceRoot)
-    return bin ? { kind: 'rustfmt', bin, cwd: dirname(request.file), ...(edition ? { edition } : {}) } : null
+    if (request.trusted) {
+      return { kind: 'rustfmt', bin, cwd: dirname(request.file), ...(edition ? { edition } : {}) }
+    }
+    // rustup's proxy picks the toolchain by the working folder, and an untrusted repo's
+    // rust-toolchain.toml may name one inside the repo; so rustfmt runs elsewhere, told its config.
+    const configPath = nearestConfig(dirname(request.file), RUSTFMT_CONFIGS)
+    return { kind: 'rustfmt', bin, cwd: tmpdir(), ...(edition ? { edition } : {}), ...(configPath ? { configPath } : {}) }
   }
   if (extension === '.toml') {
     const bin = findExecutable('taplo', request.path)
@@ -248,16 +265,23 @@ function chooseFormatter(request: FormatRequest): ProjectFormatter | null {
   return request.trusted ? projectFormatter(request.root, request.file) : null
 }
 
-// swift-format looks for .swift-format from the file's folder up to the filesystem root.
-function hasSwiftFormatConfig(file: string): boolean {
-  for (let dir = dirname(file); ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.swift-format'))) {
-      return true
+const RUSTFMT_CONFIGS = ['rustfmt.toml', '.rustfmt.toml']
+
+function nearestConfig(from: string, names: string[]): string | null {
+  for (let dir = from; ; dir = dirname(dir)) {
+    const found = names.find((name) => existsSync(join(dir, name)))
+    if (found) {
+      return join(dir, found)
     }
     if (dirname(dir) === dir) {
-      return false
+      return null
     }
   }
+}
+
+// swift-format looks for .swift-format from the file's folder up to the filesystem root.
+function hasSwiftFormatConfig(file: string): boolean {
+  return nearestConfig(dirname(file), ['.swift-format']) !== null
 }
 
 // Without a config swift-format indents by 2, and Xcode projects mostly use 4. The file's own

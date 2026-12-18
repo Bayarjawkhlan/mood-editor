@@ -38,6 +38,8 @@ export type ServerDef = {
   initializationOptions(context: ServerContext): unknown
   settings(context: ServerContext): Record<string, unknown>
   env?(context: ServerContext): Record<string, string>
+  // Notifications sent right after `initialized`.
+  afterInitialized?(context: ServerContext): { method: string; params: unknown }[]
   // What the tab shows when the root lacks something the server needs.
   notice?(root: string): string | null
 }
@@ -255,11 +257,13 @@ export function ruffBinary(context: { workspaceRoot: string; root: string; trust
 
 const RUST_ANALYZER_INSTALL = 'rustup component add rust-analyzer'
 
+// Untrusted, it does not start: it runs `cargo metadata` and `rustc -vV` in the repo, so the
+// repo's rust-toolchain.toml picks the binaries and its .cargo/config.toml can wrap rustc.
 const rustAnalyzer: ServerDef = {
   id: 'rust-analyzer',
   name: 'rust-analyzer',
   role: 'main',
-  needsTrust: false,
+  needsTrust: true,
   didSave: true,
   install: RUST_ANALYZER_INSTALL,
   extensions: { '.rs': 'rust' },
@@ -410,8 +414,8 @@ function langserver(
   name: string,
   binary: string,
   extensions: Record<string, string>,
-  settings: Record<string, unknown>,
-  initializationOptions: Record<string, unknown> = {}
+  settings: (context: ServerContext) => Record<string, unknown>,
+  initializationOptions: (context: ServerContext) => Record<string, unknown> = () => ({})
 ): ServerDef {
   return {
     id,
@@ -428,17 +432,23 @@ function langserver(
         ? { command, args: ['--stdio'] }
         : { missing: `${binary} is not on PATH. Install it with: ${LANGSERVERS_INSTALL}` }
     },
-    initializationOptions: () => ({ provideFormatter: true, ...initializationOptions }),
-    settings: () => settings
+    initializationOptions: (context) => ({ provideFormatter: true, ...initializationOptions(context) }),
+    settings
   }
 }
 
+// A file's `$schema` URL is the repo's choice, so an untrusted repo's schemas load from disk only;
+// the server asks the client (vscode/content) for any other, and the registry refuses it.
 const json = langserver(
   'json',
   'JSON',
   'vscode-json-language-server',
   { '.json': 'json', '.jsonc': 'jsonc' },
-  { json: { validate: { enable: true }, format: { enable: true }, schemas: [] }, http: { proxyStrictSSL: true } }
+  ({ trusted }) => ({
+    json: { validate: { enable: true }, format: { enable: true }, schemas: [], schemaDownload: { enable: trusted } },
+    http: { proxyStrictSSL: true }
+  }),
+  ({ trusted }) => (trusted ? {} : { handledSchemaProtocols: ['file'] })
 )
 
 const CSS_SETTINGS = { validate: true, lint: {}, format: { enable: true } }
@@ -448,7 +458,7 @@ const css = langserver(
   'CSS',
   'vscode-css-language-server',
   { '.css': 'css', '.scss': 'scss', '.less': 'less' },
-  { css: CSS_SETTINGS, scss: CSS_SETTINGS, less: CSS_SETTINGS }
+  () => ({ css: CSS_SETTINGS, scss: CSS_SETTINGS, less: CSS_SETTINGS })
 )
 
 // The HTML server checks only the CSS and JavaScript embedded in a page, not the markup itself.
@@ -457,12 +467,12 @@ const html = langserver(
   'HTML',
   'vscode-html-language-server',
   { '.html': 'html', '.htm': 'html' },
-  {
+  () => ({
     html: { validate: { scripts: true, styles: true }, format: { enable: true }, suggest: { html5: true } },
     css: CSS_SETTINGS,
     javascript: { validate: { enable: true } }
-  },
-  { embeddedLanguages: { css: true, javascript: true } }
+  }),
+  () => ({ embeddedLanguages: { css: true, javascript: true } })
 )
 
 const YAML_INSTALL = 'npm i -g yaml-language-server'
@@ -483,18 +493,21 @@ const yaml: ServerDef = {
       : { missing: `yaml-language-server is not on PATH. Install it with: ${YAML_INSTALL}` }
   },
   initializationOptions: () => ({}),
-  settings: () => ({
+  settings: ({ trusted }) => ({
     yaml: {
       validate: true,
       hover: true,
       completion: true,
       format: { enable: true },
       // The schema store maps file names (GitHub workflows, compose files) to schemas it downloads.
-      schemaStore: { enable: true },
+      schemaStore: { enable: trusted },
       schemas: {}
     },
     redhat: { telemetry: { enabled: false } }
-  })
+  }),
+  // A `# yaml-language-server: $schema=<url>` line is the repo's choice; untrusted, the server asks
+  // the client for it (vscode/content), and the registry refuses.
+  afterInitialized: ({ trusted }) => (trusted ? [] : [{ method: 'yaml/registerContentRequest', params: null }])
 }
 
 const TAILWIND_CONFIGS = ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts'].map((extension) => `tailwind.config.${extension}`)

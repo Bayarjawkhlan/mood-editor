@@ -47,15 +47,15 @@ neither way needs `pnpm install` or a build.
 
 - Errors and warnings from TypeScript, plus ESLint or oxlint when the project uses them.
 - Python errors from pyright (wrong imports, type errors) and Ruff's lint warnings.
-- Rust errors from rust-analyzer and, in a trusted repo, clippy's warnings; clippy reruns each
+- Rust errors from rust-analyzer and clippy's warnings, in a trusted repo; clippy reruns each
   time the file is saved. TOML (`Cargo.toml`, `pyproject.toml`) errors from Taplo.
 - Kotlin errors from JetBrains' kotlin-lsp and Swift errors from sourcekit-lsp, both in a trusted
   repo. ktlint (Kotlin) and SwiftLint (Swift) run when the tab opens and each time the file is
   saved, trusted or not.
 - JSON, JSONC, CSS, SCSS, Less, HTML and YAML errors from `vscode-json-language-server`,
   `vscode-css-language-server`, `vscode-html-language-server` (it checks the CSS and JavaScript
-  inside a page, not the markup) and `yaml-language-server`, which also fetches schemas from the
-  JSON Schema Store for files it recognises (GitHub workflows, compose files).
+  inside a page, not the markup) and `yaml-language-server`, which in a trusted repo also fetches
+  schemas from the JSON Schema Store for files it recognises (GitHub workflows, compose files).
 - Tailwind class completion and hover in CSS, HTML, TypeScript and JavaScript files, in a trusted
   repo that has a `tailwind.config.*` or `tailwindcss` in a `package.json`. Its suggestions join the
   main server's in one list, and its lint findings show with the others.
@@ -116,8 +116,9 @@ the topmost folder with `pnpm-workspace.yaml`, a `tsconfig.json` or `package.jso
 so a monorepo gets one server. For Python it is the uv workspace root (a `pyproject.toml` with
 `[tool.uv.workspace]`), else the nearest `pyproject.toml`, `pyrightconfig.json` or `setup.py`.
 JSON, CSS, HTML and YAML use the Orca workspace folder, and Tailwind the same root as TypeScript.
-For Rust it is the cargo workspace (`cargo locate-project --workspace`, run from the file's
-folder), else the nearest `Cargo.toml`; for TOML, the Orca workspace folder. For Kotlin it is the
+For Rust it is the cargo workspace (`cargo locate-project --workspace` on the nearest
+`Cargo.toml`, run from outside the repo so its `rust-toolchain.toml` picks nothing), else the
+nearest `Cargo.toml`; for TOML, the Orca workspace folder. For Kotlin it is the
 Gradle build: the topmost folder with `settings.gradle(.kts)`, else the nearest
 `build.gradle(.kts)`. For Swift it is the nearest folder with a `Package.swift`, an `.xcodeproj`
 or an `.xcworkspace`.
@@ -132,18 +133,26 @@ one repo share it). Until you allow it, the tab uses the global TypeScript only,
 oxlint or project formatter. For Python, pyright gets `python.pythonPath` set to the project's
 `.venv/bin/python` (and so runs it to read `sys.path`) only once you allow it; before that it reads
 the venv's `site-packages` as plain search paths, and Ruff runs from PATH with
-`--untrusted-workspace`. rust-analyzer starts with build scripts, proc macros and clippy off
-(all three compile and run the repo's code), and restarts with them on once you allow it; until
-then, code that macros generate shows no types and only rust-analyzer's own errors appear.
-`cargo metadata` still runs, so the repo's `.cargo/config.toml` and `rust-toolchain.toml` apply.
-kotlin-lsp and sourcekit-lsp do not start until you allow it: kotlin-lsp's Gradle import runs the
-build scripts (with import off it analyses nothing), SwiftPM compiles and runs `Package.swift`,
-and a `buildServer.json` names a program to start. Until then a Kotlin or Swift tab has
-highlighting, ktfmt or swift-format, and ktlint or SwiftLint, none of which runs the repo's code.
+`--untrusted-workspace`.
+rust-analyzer, kotlin-lsp and sourcekit-lsp do not start until you allow it. rust-analyzer runs
+`cargo metadata` and `rustc -vV` in the repo, so the repo's `rust-toolchain.toml` picks which
+binaries run (it can name a toolchain folder inside the repo) and its `.cargo/config.toml` can wrap
+`rustc`; once allowed, build scripts, proc macros and clippy run too. kotlin-lsp's Gradle import
+runs the build scripts (with import off it analyses nothing), SwiftPM compiles and runs
+`Package.swift`, and a `buildServer.json` names a program to start. Until then a Rust, Kotlin or
+Swift tab has highlighting, rustfmt, ktfmt or swift-format, and ktlint or SwiftLint, none of which
+runs the repo's code: rustfmt runs from outside the repo (rustup picks its toolchain by the working
+folder) and is handed the repo's `rustfmt.toml`, and SwiftLint waits for trust when the repo's
+`.swiftlint.yml` names a `parent_config` or `child_config` URL, which SwiftLint would download.
 The Tailwind server loads the project's Tailwind config and `tailwindcss` package, so it starts only
-in a trusted repo. The JSON, CSS, HTML and YAML servers run no project code.
-Run **Mood Editor: Ask again
-which repos may run their own tools** to be asked again.
+in a trusted repo. The JSON, CSS, HTML and YAML servers run no project code, but a file can name a
+schema URL (`$schema`, a `# yaml-language-server: $schema=` line); until you allow the repo, those
+URLs and the YAML schema store are not fetched, and schemas load from disk only.
+A changed answer restarts every server of the repo, idle ones included, and a server is never
+reused under the other answer.
+The question is asked from the Mood tab itself: the tab is the plugin's own code, so the worker
+takes its **Allow** as the answer, and anything that could run script in that frame could answer
+too. Run **Mood Editor: Ask again which repos may run their own tools** to be asked again.
 
 ## Format on save
 
@@ -235,7 +244,7 @@ Cmd+Click into the standard library opens.
   that is skipped and the file saves as typed; the next save tries again. ktfmt starts a JVM, about
   0.4 s on an idle Mac, so a busy machine can miss it. A Source tab's save hook has 1.6 s.
 - The Problems panel lists open files only, except rust-analyzer's workspace-wide clippy run.
-- Kotlin, Swift and Tailwind need the repo to be trusted, and a Kotlin project's first Gradle import
+- Rust, Kotlin, Swift and Tailwind need the repo to be trusted, and a Kotlin project's first Gradle import
   needs the network and takes minutes.
 - All of it is tested against the real language servers through Orca's test host, not inside the
   Orca window. These still need a person in Orca (the checklist below covers them):

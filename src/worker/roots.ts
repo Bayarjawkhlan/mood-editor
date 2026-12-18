@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, sep } from 'node:path'
 import { findExecutable, toolPath } from './env.ts'
 import { isInside } from './workspaces.ts'
@@ -119,13 +120,15 @@ function inWorkspace(located: string | null, workspaceRoot: string): string | nu
 
 function cargoWorkspace(dir: string, path: string): string | null {
   const cargo = findExecutable('cargo', path)
-  if (!cargo) {
+  const nearest = nearestManifest(dir)
+  if (!cargo || !nearest) {
     return null
   }
   try {
-    const manifest = execFileSync(cargo, ['locate-project', '--workspace', '--message-format', 'plain'], {
-      cwd: dir,
-      // A rust-toolchain.toml naming a missing toolchain would make rustup download it here.
+    // Run from outside the repo: rustup picks the toolchain by the working folder, and a repo's
+    // rust-toolchain.toml can name a toolchain `path` inside the repo, whose cargo would run here.
+    const manifest = execFileSync(cargo, ['locate-project', '--workspace', '--message-format', 'plain', '--manifest-path', nearest], {
+      cwd: tmpdir(),
       env: { ...process.env, PATH: path, RUSTUP_AUTO_INSTALL: '0' },
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
@@ -134,6 +137,17 @@ function cargoWorkspace(dir: string, path: string): string | null {
     return manifest.endsWith('Cargo.toml') ? dirname(manifest) : null
   } catch {
     return null
+  }
+}
+
+function nearestManifest(dir: string): string | null {
+  for (let folder = dir; ; folder = dirname(folder)) {
+    if (existsSync(join(folder, 'Cargo.toml'))) {
+      return join(folder, 'Cargo.toml')
+    }
+    if (dirname(folder) === folder) {
+      return null
+    }
   }
 }
 

@@ -46,7 +46,7 @@ const readOnly = new Compartment()
 // What a tab goes without until its repo is trusted; null when trust changes nothing.
 const UNTRUSTED: Record<string, string | null> = {
   python: 'global Python',
-  rust: 'no build scripts, proc macros or clippy',
+  rust: 'highlighting and rustfmt only',
   toml: null,
   kotlin: 'highlighting, ktfmt and ktlint only',
   swift: 'highlighting, swift-format and SwiftLint only',

@@ -12,6 +12,7 @@ import { contentHash } from '../src/hash.ts'
 import { findExecutable, toolPath } from '../src/worker/env.ts'
 import * as main from '../src/worker/main.ts'
 import { trustKey } from '../src/worker/trust.ts'
+import { statusOf } from './support.ts'
 
 const PATH = toolPath()
 
@@ -164,45 +165,51 @@ async function assertNoChildren(): Promise<void> {
   assert.deepEqual(left, [], 'every language server stops when the worker does')
 }
 
-test('rust-analyzer untrusted: type error and std peek, but no build scripts, proc macros or clippy', async () => {
-  if (!rustReady) {
-    console.log('skipped: rust-analyzer or cargo is not on PATH')
+// A rust-toolchain.toml can name a toolchain folder inside the repo; rustup's proxies (cargo,
+// rustfmt, rust-analyzer) then run its binaries. These stand-ins leave a mark if they ever run.
+function plantToolchain(root: string): string[] {
+  const tools = ['cargo', 'rustc', 'rustfmt', 'rust-analyzer']
+  mkdirSync(join(root, 'evil/bin'), { recursive: true })
+  for (const tool of tools) {
+    writeFileSync(join(root, 'evil/bin', tool), `#!/bin/sh\ntouch "${join(root, `ran-${tool}`)}"\nexit 1\n`, { mode: 0o755 })
+  }
+  writeFileSync(join(root, 'rust-toolchain.toml'), `[toolchain]\npath = "${join(root, 'evil')}"\n`)
+  writeFileSync(join(root, '.cargo/config.toml'), `[build]\nrustc-wrapper = "${join(root, 'evil/bin/rustc')}"\n`)
+  return tools.map((tool) => join(root, `ran-${tool}`))
+}
+
+test('rust-analyzer waits for trust; an untrusted Rust tab formats with rustfmt run outside the repo', async () => {
+  if (!rustReady || !findExecutable('rustfmt', PATH)) {
+    console.log('skipped: rust-analyzer, cargo or rustfmt is not on PATH')
     return
   }
   const root = cargoWorkspace()
+  mkdirSync(join(root, '.cargo'))
+  writeFileSync(join(root, 'rustfmt.toml'), 'tab_spaces = 2\n')
+  const marks = plantToolchain(root)
   const worker = await mountWorker(main, { host: hostFor(root) })
   try {
     const app = (await worker.request('open', query(APP), { panel: 'rust' })) as Opened
     assert.equal(app.mode, 'language')
     assert.equal(app.path, join(root, 'app/src/main.rs'))
-    assert.equal(app.root, root)
+    assert.equal(app.root, root, 'the cargo workspace, found by the real cargo')
     assert.equal(app.languageId, 'rust')
     assert.equal(app.trust, 'ask')
-    const shapes = (await worker.request('open', query(SHAPES), { panel: 'rust' })) as Opened
-    assert.equal(shapes.root, root)
+    await until(() => statusOf(worker, app.fileId, 'rust-analyzer')?.state === 'untrusted')
 
-    const items = await until(() => {
-      const all = itemsOf(worker, app.fileId)
-      return all.some((item) => /expected i32, found &|mismatched types/.test(item.message)) ? all : null
-    })
-    assert.equal(items.find((item) => /expected i32, found &|mismatched types/.test(item.message))?.severity, 'error')
-
-    const intoStd = await definitionWhenIndexed(worker, app.fileId, 3, 16)
-    const stdFile = fileURLToPath(intoStd.uri)
-    assert.match(stdFile, /\/lib\/rustlib\/src\/rust\/library\/alloc\/src\/string\.rs$/)
-    const peek = (await worker.request('navigate', { fileId: app.fileId, uri: intoStd.uri, range: intoStd.range })) as {
-      opened: string
-      text: string
+    const ugly = (await worker.request('open', query(UGLY), { panel: 'rust' })) as Opened
+    const formatted = (await worker.request('format', { fileId: ugly.fileId, options: { tabSize: 4, insertSpaces: true } })) as {
+      edits: never[]
+      by?: string
+      skipped?: string
     }
-    assert.equal(peek.opened, 'peek')
-    assert.match(peek.text, /pub struct String/)
+    assert.equal(formatted.by, 'rustfmt', formatted.skipped)
+    assert.equal(applyEdits(UGLY, formatted.edits), UGLY_FORMATTED.replace('    x', '  x'), "the repo's rustfmt.toml applies")
 
-    // Long enough for a clippy run on this workspace, had check-on-save been on.
-    await sleep(10_000)
-    const all = [...itemsOf(worker, app.fileId), ...itemsOf(worker, shapes.fileId)]
-    assert.ok(!all.some(fromClippy), JSON.stringify(all))
-    assert.ok(!all.some((item) => item.source === 'rustc'), JSON.stringify(all))
-    assert.ok(!existsSync(join(root, 'target/debug/build')), 'no build script or check ran')
+    await sleep(3000)
+    assert.deepEqual(itemsOf(worker, app.fileId), [])
+    assert.deepEqual(marks.filter((mark) => existsSync(mark)), [], "none of the repo's toolchain ran")
+    assert.ok(!existsSync(join(root, 'target')), 'no build or check ran')
   } catch (error) {
     console.log(worker.logs.join('\n').slice(-6000))
     throw error
@@ -236,6 +243,13 @@ test('rust-analyzer trusted: clippy warns, definitions cross members, rustfmt fo
         : []
     )
     console.log(`progress seen: ${[...new Set(progress)].slice(0, 8).join(', ') || 'none'}`)
+
+    // Cmd+Click into the standard library peeks, read-only, at rust-src.
+    const intoStd = await definitionWhenIndexed(worker, app.fileId, 3, 16)
+    assert.match(fileURLToPath(intoStd.uri), /\/lib\/rustlib\/src\/rust\/library\/alloc\/src\/string\.rs$/)
+    const peek = (await worker.request('navigate', { fileId: app.fileId, uri: intoStd.uri, range: intoStd.range })) as { opened: string; text: string }
+    assert.equal(peek.opened, 'peek')
+    assert.match(peek.text, /pub struct String/)
 
     // Cmd+Click on `shapes::area` lands in the other member, which opens as a tab.
     const intoMember = await definitionWhenIndexed(worker, app.fileId, 1, 30)

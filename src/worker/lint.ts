@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process'
-import { realpathSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { extname, isAbsolute, join } from 'node:path'
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path'
 import type { DiagnosticItem, Severity } from '../protocol.ts'
 import { findExecutable } from './env.ts'
 import type { ServerContext } from './lsp/servers.ts'
+import { foldersBetween } from './roots.ts'
 
 // Linters with no language server: they run on the saved file and report JSON. Ported from
 // mood-code's src-tauri/src/lsp/lint.rs.
@@ -14,7 +15,8 @@ export type SaveLinter = {
   // Like ServerDef.needsTrust; neither of these runs code from the repo.
   needsTrust: boolean
   extensions: string[]
-  command(context: ServerContext): { command: string; args: string[] } | { missing: string }
+  // `untrusted`: this repo's config would make the linter do something only a trusted repo may.
+  command(context: ServerContext): { command: string; args: string[] } | { missing: string } | { untrusted: string }
   parse(output: string, file: string, cwd: string): Finding[]
 }
 
@@ -68,8 +70,11 @@ const swiftlint: SaveLinter = {
   name: 'SwiftLint',
   needsTrust: false,
   extensions: ['.swift'],
-  command({ path, file }) {
+  command({ path, file, root, trusted }) {
     const command = findExecutable('swiftlint', path)
+    if (command && !trusted && remoteSwiftlintConfig(root, file)) {
+      return { untrusted: 'SwiftLint runs once you allow this repo: its .swiftlint.yml fetches a config from the network.' }
+    }
     return command
       ? { command, args: ['lint', '--reporter', 'json', '--quiet', file] }
       : { missing: `swiftlint is not on PATH. Install it with: ${SWIFTLINT_INSTALL}` }
@@ -91,6 +96,34 @@ const swiftlint: SaveLinter = {
     }
     return found
   }
+}
+
+const SWIFTLINT_CONFIGS = ['.swiftlint.yml', '.swiftlint.yaml']
+
+// parent_config and child_config may name a URL, which SwiftLint downloads; a local one is followed.
+export function remoteSwiftlintConfig(root: string, file: string): boolean {
+  const queue = foldersBetween(root, file).flatMap((dir) => SWIFTLINT_CONFIGS.map((name) => join(dir, name)))
+  const seen = new Set<string>()
+  while (queue.length > 0 && seen.size < 50) {
+    const config = queue.shift() as string
+    if (seen.has(config)) {
+      continue
+    }
+    seen.add(config)
+    let text: string
+    try {
+      text = readFileSync(config, 'utf8')
+    } catch {
+      continue
+    }
+    for (const match of text.matchAll(/^\s*(?:parent|child)_config\s*:\s*["']?([^"'#\s]+)/gm)) {
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(match[1])) {
+        return true
+      }
+      queue.push(resolve(dirname(config), match[1]))
+    }
+  }
+  return false
 }
 
 export const SAVE_LINTERS: SaveLinter[] = [ktlint, swiftlint]

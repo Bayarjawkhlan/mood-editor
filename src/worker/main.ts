@@ -336,11 +336,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw Object.assign(new Error('this file is not open'), { code: 'invalid_params' })
     }
     const answer = allow ? 'allow' : 'deny'
-    const previous = await trust.get(key)
     await trust.set(key, answer)
-    if ((previous === 'allow') !== allow) {
-      current.retrust(key, allow)
-    }
+    current.retrust(key, allow)
     log(`trust: ${answer} for ${key}`)
     orca.panels.post('trusted', { trustKey: key, trust: answer })
     return { ok: true as const }
@@ -405,7 +402,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         path,
         timeoutMs: remaining(),
         lsp: () =>
-          current.formatUnopened(match.def, root, absolute, match.languageId, event.text, detectIndent(event.text), remaining())
+          current.formatUnopened(match.def, root, absolute, match.languageId, event.text, detectIndent(event.text), remaining(), trusted)
       })
       if (result.edits.length === 0) {
         return

@@ -438,7 +438,7 @@ export class Registry {
   }
 
   trustKeys(): string[] {
-    return [...new Set([...this.docs.values()].map((doc) => doc.trustKey))]
+    return [...new Set([...[...this.docs.values()].map((doc) => doc.trustKey), ...[...this.servers.values()].map((server) => server.trustKey)])]
   }
 
   // A Source tab's save: format through a running server without keeping the file open in it.
@@ -449,10 +449,17 @@ export class Registry {
     languageId: string,
     text: string,
     options: { tabSize: number; insertSpaces: boolean },
-    timeoutMs: number
+    timeoutMs: number,
+    trusted: boolean
   ): Promise<TextEdit[] | null> {
     const server = this.servers.get(`${def.id}\0${root}`)
-    if (!server || server.state !== 'ready' || !server.connection?.running || !server.capabilities?.documentFormattingProvider) {
+    if (
+      !server ||
+      server.context.trusted !== trusted ||
+      server.state !== 'ready' ||
+      !server.connection?.running ||
+      !server.capabilities?.documentFormattingProvider
+    ) {
       return null
     }
     const connection = server.connection
@@ -472,9 +479,15 @@ export class Registry {
   // The trust answer changed: every server of that repo restarts with the new answer, which can
   // add or remove linters and switch TypeScript between the project's and the global one.
   retrust(trustKey: string, trusted: boolean): number {
-    const docs = [...this.docs.values()].filter((doc) => doc.trustKey === trustKey)
+    const docs = [...this.docs.values()].filter((doc) => doc.trustKey === trustKey && doc.trusted !== trusted)
     for (const doc of docs) {
       doc.trusted = trusted
+    }
+    // An idle server would otherwise keep the old answer until it is reused.
+    for (const server of [...this.servers.values()]) {
+      if (server.trustKey === trustKey && server.docs.size === 0 && server.context.trusted !== trusted) {
+        this.stop(server)
+      }
     }
     this.reattach(docs)
     return docs.length
@@ -544,6 +557,11 @@ export class Registry {
       const command = linter.command(context)
       if ('missing' in command) {
         this.setLintStatus(doc, linter, { server: linter.name, state: 'missing', detail: command.missing })
+        continue
+      }
+      if ('untrusted' in command) {
+        doc.lints.delete(linter.id)
+        this.setLintStatus(doc, linter, { server: linter.name, state: 'untrusted', detail: command.untrusted })
         continue
       }
       if (!doc.lintStatus.has(linter.id)) {
@@ -752,10 +770,12 @@ export class Registry {
   private serverFor(def: ServerDef, context: ServerContext, trustKey: string): Server {
     const key = `${def.id}\0${context.root}`
     const existing = this.servers.get(key)
-    if (existing && (existing.state === 'starting' || existing.state === 'ready' || existing.state === 'untrusted')) {
+    // A server started under the other trust answer runs with the wrong tools and settings.
+    const sameTrust = existing?.context.trusted === context.trusted
+    if (existing && sameTrust && (existing.state === 'starting' || existing.state === 'ready' || existing.state === 'untrusted')) {
       return existing
     }
-    if (existing && existing.restartTimer) {
+    if (existing && sameTrust && existing.restartTimer) {
       return existing
     }
     if (existing) {
@@ -865,6 +885,10 @@ export class Registry {
       }
       return null
     })
+    // Servers ask for schemas over the network through this only in an untrusted repo.
+    connection.onRequest('vscode/content', () => {
+      throw new Error('Schemas from the network load once you allow this repo to run its own tools.')
+    })
     connection.onRequest('workspace/configuration', (params) =>
       ((params as { items?: unknown[] }).items ?? []).map((item) => configurationSection(def.settings(server.context), item))
     )
@@ -880,6 +904,9 @@ export class Registry {
       .then((result) => {
         server.capabilities = result?.capabilities ?? {}
         connection.notify('initialized', {})
+        for (const { method, params } of def.afterInitialized?.(server.context) ?? []) {
+          connection.notify(method, params)
+        }
         connection.notify('workspace/didChangeConfiguration', { settings: def.settings(server.context) })
         server.state = 'ready'
         server.detail = undefined

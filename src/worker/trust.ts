@@ -62,20 +62,32 @@ function kindOf(path: string): 'dir' | 'file' | null {
 }
 
 export class TrustStore {
+  // Writes read the stored answers and write them back, so they run one at a time.
+  private writes: Promise<unknown> = Promise.resolve()
+
   constructor(private readonly storage: Storage) {}
 
   async get(key: string): Promise<TrustAnswer | null> {
+    await this.writes
     const answers = await this.all()
     return answers[key] ?? null
   }
 
-  async set(key: string, answer: TrustAnswer): Promise<void> {
-    const answers = await this.all()
-    await this.storage.set(STORAGE_KEY, { ...answers, [key]: answer })
+  set(key: string, answer: TrustAnswer): Promise<void> {
+    return this.write(async () => {
+      const answers = await this.all()
+      await this.storage.set(STORAGE_KEY, { ...answers, [key]: answer })
+    })
   }
 
-  async clear(): Promise<void> {
-    await this.storage.set(STORAGE_KEY, {})
+  clear(): Promise<void> {
+    return this.write(() => this.storage.set(STORAGE_KEY, {}))
+  }
+
+  private write(task: () => Promise<void>): Promise<void> {
+    const next = this.writes.then(task)
+    this.writes = next.catch(() => {})
+    return next
   }
 
   private async all(): Promise<Record<string, TrustAnswer>> {
