@@ -1,6 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
-import { readdir } from 'node:fs/promises'
-import { extname, join, relative, sep } from 'node:path'
+import { readdir, realpath } from 'node:fs/promises'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { SKIPPED_DIRS } from './locate.ts'
 
 export type LocalWorkspace = { id: string; path: string; name: string }
@@ -32,6 +32,37 @@ export function workspaceOf<W extends { path: string }>(file: string, workspaces
 
 export function isInside(file: string, folder: string): boolean {
   return file === folder || file.startsWith(folder.endsWith(sep) ? folder : folder + sep)
+}
+
+// The path with `..` and every symlink resolved; a file not written yet resolves through its folder.
+export async function canonicalPath(file: string): Promise<string> {
+  const absolute = resolve(file)
+  try {
+    return await realpath(absolute)
+  } catch {
+    try {
+      return join(await realpath(dirname(absolute)), basename(absolute))
+    } catch {
+      return absolute
+    }
+  }
+}
+
+// The workspace that really holds the file, and the file's path spelled from that workspace's
+// path, so `/ws/../elsewhere` and a symlink out of the workspace both fall outside it.
+export async function containingWorkspace<W extends { path: string }>(
+  file: string,
+  workspaces: W[]
+): Promise<{ workspace: W; path: string } | null> {
+  const real = await canonicalPath(file)
+  let best: { workspace: W; path: string; depth: number } | null = null
+  for (const workspace of workspaces) {
+    const folder = await canonicalPath(workspace.path)
+    if (isInside(real, folder) && (!best || folder.length > best.depth)) {
+      best = { workspace, path: join(workspace.path, relative(folder, real)), depth: folder.length }
+    }
+  }
+  return best && { workspace: best.workspace, path: best.path }
 }
 
 const INSTALLED_DIRS = new Set(['node_modules', 'site-packages', '.venv'])

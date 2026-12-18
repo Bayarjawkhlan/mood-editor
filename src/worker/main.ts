@@ -1,5 +1,5 @@
 import type { OrcaWorkerApi, PanelCaller } from 'orca/worker'
-import { readFile, stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { type TextEdit, applyEdits } from '../diff.ts'
@@ -12,12 +12,21 @@ import { NavigationIntents } from './intents.ts'
 import { parseJarUri, readZipEntry } from './jar.ts'
 import { locate, sameContent } from './locate.ts'
 import { extensionsForEditor, languageForEditor, mainServerFor } from './lsp/servers.ts'
+import { NavigationTargets, peekFile, peekText } from './peek.ts'
 import { buildProblems } from './problems.ts'
 import { withPreviews } from './references.ts'
 import { Registry } from './registry.ts'
 import { type StatusBarItem, statusBarItem } from './status-bar.ts'
 import { TrustStore, trustKey } from './trust.ts'
-import { type LocalWorkspace, isInside, isReadOnlyPath, localWorkspaces, searchFiles, workspaceOf } from './workspaces.ts'
+import {
+  type LocalWorkspace,
+  containingWorkspace,
+  isInside,
+  isReadOnlyPath,
+  localWorkspaces,
+  searchFiles,
+  workspaceOf
+} from './workspaces.ts'
 
 const LOCATE_BUDGET_MS = 1500
 const LOCATE_MAX_ENTRIES = 200_000
@@ -28,10 +37,6 @@ export const MAX_FILE_BYTES = 2 * 1024 * 1024
 const TAB_FORMAT_MS = 700
 // A save hook past 2 s is skipped; host calls come out of the same budget.
 const HOOK_FORMAT_MS = 1600
-
-const PEEK_LINES_BEFORE = 200
-const PEEK_LINES_AFTER = 800
-const PEEK_MAX_BYTES = 256 * 1024
 
 const LSP_METHODS = new Set<LspMethod>([
   'textDocument/hover',
@@ -81,7 +86,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
   registry = current
-  sweeper = setInterval(() => current.sweep(), SWEEP_MS)
+  const targets = new NavigationTargets()
+  sweeper = setInterval(() => {
+    current.sweep()
+    targets.prune((fileId) => current.fileInfo(fileId) !== null)
+  }, SWEEP_MS)
   stopChanges = () => changeTimer && clearTimeout(changeTimer)
 
   // The status bar follows the focused workspace, which workspace.changed reports.
@@ -165,8 +174,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const started = Date.now()
     const { workspaces } = await localWorkspaces(orca)
-    if (known && (await isFile(known)) && workspaceOf(known, workspaces)) {
-      return openFile(panel, known, workspaces, hash, undefined)
+    const chosen = known ? await containingWorkspace(known, workspaces) : null
+    if (chosen && (await isFile(chosen.path))) {
+      return openFile(panel, chosen.path, workspaces, hash, undefined)
     }
     for (const intent of intents.pending()) {
       if ((await sameContent(intent.path, { hash, bytes })) && intents.take(intent)) {
@@ -214,6 +224,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('close', ({ fileId }) => {
     current.close(fileId)
+    targets.forget(fileId)
     return { ok: true as const }
   })
 
@@ -224,6 +235,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw Object.assign(new Error(`${method} is not forwarded`), { code: 'invalid_params' })
     }
     const result = await current.request(fileId, method, params, signal)
+    if (method === 'textDocument/definition' || method === 'textDocument/references') {
+      await targets.record(fileId, result)
+    }
     if (method === 'textDocument/references') {
       return (await withPreviews(result, (file) => current.textOf(file))) as never
     }
@@ -236,10 +250,18 @@ export default function activate(orca: OrcaWorkerApi): void {
     return result as never
   })
 
-  orca.panels.handle('navigate', async ({ uri, range }): Promise<NavigateResult> => {
+  // Inside a workspace the target opens in a tab; outside, only a file this tab's own definition or
+  // references answer named is read, and only around the target.
+  orca.panels.handle('navigate', async ({ fileId, uri, range }): Promise<NavigateResult> => {
+    if (!current.fileInfo(fileId)) {
+      throw Object.assign(new Error('this file is not open'), { code: 'invalid_params' })
+    }
     const jar = parseJarUri(uri)
     if (jar) {
-      const entry = await readZipEntry(jar.jar, jar.entry).catch(() => null)
+      if (!(await targets.allows(fileId, uri))) {
+        throw Object.assign(new Error('only a definition or reference this tab was given can be peeked'), { code: 'invalid_params' })
+      }
+      const entry = await readZipEntry(await realpath(jar.jar), jar.entry).catch(() => null)
       if (!entry) {
         throw Object.assign(new Error(`${jar.entry} is not in ${jar.jar}`), { code: 'invalid_params' })
       }
@@ -250,12 +272,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw Object.assign(new Error('only an existing file: URI can be opened'), { code: 'invalid_params' })
     }
     const { workspaces } = await localWorkspaces(orca)
-    const workspace = workspaceOf(file, workspaces)
-    if (!workspace) {
-      return peek(file, range)
+    const inside = await containingWorkspace(file, workspaces)
+    if (inside) {
+      await openInTab(inside.path, range, inside.workspace)
+      return { opened: 'tab' }
     }
-    await openInTab(file, range, workspace)
-    return { opened: 'tab' }
+    if (!(await targets.allows(fileId, uri))) {
+      throw Object.assign(new Error('only a definition or reference this tab was given can be peeked'), { code: 'invalid_params' })
+    }
+    return peekFile(await realpath(file), range)
   })
 
   // A tab that already shows the file moves to the range; a new one claims the intent when it opens.
@@ -278,11 +303,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('problems.open', async ({ path: file, range }) => {
     const { workspaces } = await localWorkspaces(orca)
-    const workspace = workspaceOf(file, workspaces)
-    if (!workspace || !(await isFile(file))) {
+    const inside = await containingWorkspace(file, workspaces)
+    if (!inside || !(await isFile(inside.path))) {
       throw Object.assign(new Error(`${file} is not a file in an open workspace`), { code: 'invalid_params' })
     }
-    await openInTab(file, range, workspace)
+    await openInTab(inside.path, range, inside.workspace)
     return { opened: 'tab' as const }
   })
 
@@ -358,13 +383,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       const { workspaces } = await localWorkspaces(orca)
       const base = workspaces.find((workspace) => workspace.id === event.workspaceId)?.path
-      const absolute = isAbsolute(event.path) ? event.path : base ? join(base, event.path) : null
-      if (!absolute || current.isOpen(absolute)) {
+      const given = isAbsolute(event.path) ? event.path : base ? join(base, event.path) : null
+      const inside = given ? await containingWorkspace(given, workspaces) : null
+      if (!inside || current.isOpen(inside.path)) {
         return
       }
+      const { path: absolute, workspace } = inside
       const match = mainServerFor(absolute)
-      const workspace = workspaceOf(absolute, workspaces)
-      if (!match || !workspace || isReadOnlyPath(absolute, workspace)) {
+      if (!match || isReadOnlyPath(absolute, workspace)) {
         return
       }
       const root = match.def.root(workspace.path, absolute)
@@ -458,33 +484,5 @@ async function isFile(file: string): Promise<boolean> {
     return (await stat(file)).isFile()
   } catch {
     return false
-  }
-}
-
-async function peek(file: string, range: Range): Promise<NavigateResult> {
-  return peekText(file, await readFile(file, 'utf8'), range)
-}
-
-// A slice around the target, numbered from `firstLine`, small enough for one answer.
-function peekText(path: string, text: string, range: Range): NavigateResult {
-  const lines = text.split('\n')
-  const firstLine = Math.max(0, range.start.line - PEEK_LINES_BEFORE)
-  const lastLine = Math.min(lines.length, range.start.line + PEEK_LINES_AFTER)
-  const kept: string[] = []
-  let bytes = 0
-  for (let line = firstLine; line < lastLine; line++) {
-    bytes += Buffer.byteLength(lines[line]) + 1
-    if (bytes > PEEK_MAX_BYTES) {
-      break
-    }
-    kept.push(lines[line])
-  }
-  return {
-    opened: 'peek',
-    path,
-    text: kept.join('\n'),
-    firstLine,
-    range,
-    truncated: firstLine > 0 || firstLine + kept.length < lines.length
   }
 }
