@@ -3,7 +3,7 @@
 An Orca plugin that gives Orca a real code editor: errors and warnings on each line, hover,
 go to definition, completion and format on save, through the language servers on your machine.
 
-**Status:** Phase 3 (TypeScript, JavaScript, Python with uv, Rust and TOML). See `docs/mood-editor-plan-review-design.md`
+**Status:** Phase 4 (TypeScript, JavaScript, Python with uv, Rust, TOML, Kotlin and Swift). See `docs/mood-editor-plan-review-design.md`
 for the design decisions.
 
 ## What a Mood tab does
@@ -12,16 +12,24 @@ for the design decisions.
 - Python errors from pyright (wrong imports, type errors) and Ruff's lint warnings.
 - Rust errors from rust-analyzer and, in a trusted repo, clippy's warnings; clippy reruns each
   time the file is saved. TOML (`Cargo.toml`, `pyproject.toml`) errors from Taplo.
+- Kotlin errors from JetBrains' kotlin-lsp and Swift errors from sourcekit-lsp, both in a trusted
+  repo. ktlint (Kotlin) and SwiftLint (Swift) run when the tab opens and each time the file is
+  saved, trusted or not.
+- An Xcode project without a `buildServer.json` gets a notice with the command that writes one.
 - While a server is still working, the status line says so (rust-analyzer: `indexing 40%`).
 - Hover cards, signature help, and completion with auto-imports.
 - Cmd+Click or F12 goes to a definition. A file in the same workspace opens in its own tab at the
   definition; a file outside it (a global TypeScript lib, pyright's typeshed stubs, a crate in
-  `~/.cargo/registry/src` or Rust's standard library, for example) opens in a read-only peek.
+  `~/.cargo/registry/src`, Rust's standard library, a Swift SDK interface, or a Kotlin library's
+  sources jar in `~/.gradle/caches`, for example) opens in a read-only peek.
   Files in `node_modules`, `.venv`, `site-packages`, Python's stdlib, TypeScript's `lib.*.d.ts`,
-  `~/.cargo/registry/src`, `~/.cargo/git/checkouts`, the toolchain's `lib/rustlib/src` and files
-  outside the workspace open read-only.
-- Format on save: Python with `ruff format`; Rust with `rustfmt`; TOML with `taplo fmt`;
-  TypeScript with the project's oxfmt, Biome or Prettier, or the language server.
+  `~/.cargo/registry/src`, `~/.cargo/git/checkouts`, the toolchain's `lib/rustlib/src`,
+  `~/.gradle/caches`, `~/.m2/repository`, SwiftPM checkouts (`.build/checkouts`, DerivedData's
+  `SourcePackages/checkouts`), Xcode's SDKs and toolchains, and files outside the workspace open
+  read-only.
+- Format on save: Python with `ruff format`; Rust with `rustfmt`; TOML with `taplo fmt`; Kotlin
+  with `ktfmt`; Swift with `swift-format`; TypeScript with the project's oxfmt, Biome or Prettier,
+  or the language server.
 - When the file changes on disk while you type, both sets of changes are merged line by line;
   where they touch the same lines, your typing wins.
 
@@ -39,7 +47,10 @@ the topmost folder with `pnpm-workspace.yaml`, a `tsconfig.json` or `package.jso
 so a monorepo gets one server. For Python it is the uv workspace root (a `pyproject.toml` with
 `[tool.uv.workspace]`), else the nearest `pyproject.toml`, `pyrightconfig.json` or `setup.py`.
 For Rust it is the cargo workspace (`cargo locate-project --workspace`, run from the file's
-folder), else the nearest `Cargo.toml`; for TOML, the Orca workspace folder.
+folder), else the nearest `Cargo.toml`; for TOML, the Orca workspace folder. For Kotlin it is the
+Gradle build: the topmost folder with `settings.gradle(.kts)`, else the nearest
+`build.gradle(.kts)`. For Swift it is the nearest folder with a `Package.swift`, an `.xcodeproj`
+or an `.xcworkspace`.
 A crashed server restarts after 1 s, 5 s and 30 s, then gives up
 and says so in the status line.
 
@@ -55,6 +66,10 @@ the venv's `site-packages` as plain search paths, and Ruff runs from PATH with
 (all three compile and run the repo's code), and restarts with them on once you allow it; until
 then, code that macros generate shows no types and only rust-analyzer's own errors appear.
 `cargo metadata` still runs, so the repo's `.cargo/config.toml` and `rust-toolchain.toml` apply.
+kotlin-lsp and sourcekit-lsp do not start until you allow it: kotlin-lsp's Gradle import runs the
+build scripts (with import off it analyses nothing), SwiftPM compiles and runs `Package.swift`,
+and a `buildServer.json` names a program to start. Until then a Kotlin or Swift tab has
+highlighting, ktfmt or swift-format, and ktlint or SwiftLint, none of which runs the repo's code.
 Run **Mood Editor: Ask again
 which repos may run their own tools** to be asked again.
 
@@ -67,6 +82,11 @@ Rust files format with `rustfmt --emit stdout --edition <edition>`, the edition 
 package's `Cargo.toml` (or its workspace's, when it inherits it), as `cargo fmt` would pass it;
 `rustfmt.toml` is found from the file's folder upwards. Without `rustfmt`, rust-analyzer formats.
 TOML files format with `taplo fmt -` and the nearest `.taplo.toml`, else through Taplo's server.
+
+Kotlin files format with `ktfmt --kotlinlang-style` (four spaces, the style ktlint checks), with
+the project's `.editorconfig` applied; without `ktfmt`, kotlin-lsp formats. Swift files format with
+`xcrun swift-format format` and the nearest `.swift-format`; without one, swift-format keeps the
+file's own indentation instead of its default of two spaces.
 
 For TypeScript, the formatter comes from the config file nearest the file: `.oxfmtrc.json` or `oxfmt.config.*` for oxfmt,
 `biome.json(c)` for Biome, a Prettier config (or `prettier` in `package.json`) for Prettier. The
@@ -101,9 +121,19 @@ a login shell, so the worker adds nvm's default Node, `~/Library/pnpm/bin`, `~/.
 | Ruff | `uv tool install ruff`, or the project's own `ruff` in `.venv` |
 | Rust | `rustup component add rust-analyzer clippy rustfmt rust-src` |
 | TOML | `brew install taplo` |
+| Kotlin | `brew install JetBrains/utils/kotlin-lsp`, and a JDK 17 or newer for Gradle |
+| ktfmt, ktlint | `brew install ktfmt ktlint` |
+| Swift | Xcode (`xcrun sourcekit-lsp`, `xcrun swift-format`) |
+| SwiftLint | `brew install swiftlint` |
+| Xcode projects | `brew install xcode-build-server`, then `xcode-build-server config` in the project |
 
 `typescript@6` is the fallback when a project has no `typescript` of its own; TypeScript 7 ships
 no `tsserver.js`.
+
+kotlin-lsp runs on the JetBrains Runtime it ships with. Gradle import runs on `JAVA_HOME`, or else
+the JDK `/usr/libexec/java_home` finds (17 first, then 21, then any newer). The first import of a
+project downloads Gradle, its plugins and the dependencies, and leaves a Gradle daemon running, as
+IntelliJ does; `gradle --stop` stops it.
 
 `~/.cargo/bin/rust-analyzer` is rustup's proxy, which exists even when the component is not
 installed; the tab then says to run `rustup component add rust-analyzer`. `rust-src` is what
