@@ -36,6 +36,7 @@ import type { DefinitionTarget } from './language/types.ts'
 import { closePeek, showPeek } from './peek.ts'
 import { closeReferences, showReferences } from './references.ts'
 import { entryLanguage, syntaxFor } from './syntax.ts'
+import { lineBreakOf, toChanges } from './text-sync.ts'
 import { applyTypography } from './theme.ts'
 
 const outside = Annotation.define<boolean>()
@@ -63,13 +64,14 @@ const UNTRUSTED: Record<string, string | null> = {
 const FORMAT_BUDGET_MS = 800
 
 const session = await orca.document!.session<string>({ merge: merge3 })
-const lineBreak = session.value.includes('\r\n') ? '\r\n' : '\n'
+const lineBreak = lineBreakOf(session.value)
 
 const status = document.getElementById('status') as HTMLElement
 
 const servers = new Map<string, { state: ServerState; detail?: string; progress?: string }>()
 let serverFeatures: ServerFeatures | null = null
 let opened: Extract<OpenResult, { mode: 'language' }> | null = null
+let parked = false
 
 const view = new EditorView({
   parent: document.getElementById('editor') as HTMLElement,
@@ -109,7 +111,7 @@ const view = new EditorView({
         }
         for (const tr of update.transactions) {
           if (tr.docChanged) {
-            bridge.queue(lspChanges(tr))
+            bridge.queue(lspChanges(tr), lspLength(tr.newDoc), tr.annotation(outside) === true)
           }
         }
       })
@@ -130,6 +132,10 @@ const bridge = new Bridge(() => view.state.sliceDoc(), {
     renderStatus()
   },
   reveal: (range) => revealRange(range),
+  parked: () => {
+    parked = true
+    renderStatus()
+  },
   trusted: (trust) => {
     if (opened) {
       opened = { ...opened, trust }
@@ -174,9 +180,29 @@ orca.on('editor.flush', async () => {
   if (edits.length === 0 || view.state.doc !== before) {
     return
   }
-  view.dispatch({ changes: toChanges(before, edits), userEvent: 'format' })
+  view.dispatch({ changes: toChanges(before, edits, lineBreak), userEvent: 'format' })
   await session.flush()
 })
+
+// A stopped server (the server cap) starts again on a click on the status line.
+status.addEventListener('click', () => {
+  if (!opened || !(parked || servers.get(opened.server)?.state === 'stopped')) {
+    return
+  }
+  parked = false
+  void bridge.restart().catch((error: unknown) => console.warn('mood-editor: reopen failed', error))
+})
+
+let disposed = false
+const dispose = (event: Event) => {
+  if (disposed || (event instanceof PageTransitionEvent && event.persisted)) {
+    return
+  }
+  disposed = true
+  bridge.dispose()
+}
+window.addEventListener('pagehide', dispose)
+window.addEventListener('beforeunload', dispose)
 
 applyTypography()
 view.focus()
@@ -208,6 +234,7 @@ function onOpened(result: OpenResult): void {
     return
   }
   opened = result
+  parked = false
   hideBar('single-file')
   servers.clear()
   setClient({
@@ -324,21 +351,17 @@ function renderStatus(): void {
   const parts = [...servers].map(([server, { state, progress }]) => `${server}: ${state === 'untrusted' ? 'off' : (progress ?? state)}`)
   const fallback = opened.languageId in UNTRUSTED ? UNTRUSTED[opened.languageId] : 'global TypeScript'
   const trust = opened.trust === 'allow' || fallback === null ? '' : ` · ${fallback} (repo not trusted)`
+  const main = servers.get(opened.server)
+  if (parked || main?.state === 'stopped') {
+    status.textContent = `${opened.server}: stopped · type or click here to start it`
+    status.dataset.state = 'stopped'
+    status.title = [opened.path, ...(main?.detail ? [main.detail] : [])].join('\n')
+    return
+  }
   status.textContent = (parts.join(' · ') || opened.server) + trust
   const worst = [...servers.values()].find((entry) => entry.state === 'failed' || entry.state === 'missing')
   status.dataset.state = worst?.state ?? servers.get(opened.server)?.state ?? 'starting'
   status.title = [opened.path, ...[...servers.values()].flatMap((entry) => (entry.detail ? [entry.detail] : []))].join('\n')
-}
-
-// Server edits are all against the text the request saw; CodeMirror maps the cursor through them.
-function toChanges(doc: Text, edits: TextEdit[]) {
-  return edits
-    .map((edit) => {
-      const from = toOffset(doc, edit.range.start)
-      const to = Math.max(from, toOffset(doc, edit.range.end))
-      return { from, to, insert: edit.newText.replace(/\r\n/g, '\n') }
-    })
-    .sort((a, b) => a.from - b.from)
 }
 
 // LSP counts positions within a line, so CRLF files need no offset fix-up here.
@@ -352,6 +375,11 @@ function lspChanges(tr: Transaction): TextChange[] {
     })
   })
   return changes.reverse()
+}
+
+// The length the worker counts: sliceDoc() joins lines with the file's own line break.
+function lspLength(doc: Text): number {
+  return doc.length + (doc.lines - 1) * (lineBreak.length - 1)
 }
 
 function lspPosition(doc: Text, offset: number): Position {

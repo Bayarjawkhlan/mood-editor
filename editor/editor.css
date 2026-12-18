@@ -215,6 +215,10 @@ body {
   color: var(--mood-danger);
 }
 
+#status[data-state='stopped'] {
+  cursor: pointer;
+}
+
 .cm-editor {
   --tok-keyword: #c586c0;
   --tok-control: #c586c0;
