@@ -34,7 +34,11 @@ import { definitionsAt, diagnosticsFor, hoverAt, isEnabled, onDiagnostics, serve
 const HOVER_DELAY_MS = 300
 
 // `reveal` opens a target in another file; the worker decides between a new tab and a read-only peek.
-type LanguageContext = { path: string; reveal: (target: DefinitionTarget) => void }
+type LanguageContext = {
+  path: string
+  reveal: (target: DefinitionTarget) => void
+  references: (view: EditorView, pos: number) => void
+}
 
 const languageContext = Facet.define<LanguageContext, LanguageContext | null>({
   combine: (values) => values[0] ?? null
@@ -454,8 +458,12 @@ const theme = EditorView.theme({
   }
 })
 
-export const languageFeatures = (path: string, reveal: LanguageContext['reveal']): Extension => [
-  languageContext.of({ path, reveal }),
+export const languageFeatures = (
+  path: string,
+  reveal: LanguageContext['reveal'],
+  references: LanguageContext['references']
+): Extension => [
+  languageContext.of({ path, reveal, references }),
   hoverTooltip(hoverCardAt, { hoverTime: HOVER_DELAY_MS, hideOn: (transaction) => transaction.docChanged }),
   pinnedTooltip,
   diagnosticsPlugin,
@@ -487,6 +495,10 @@ const command = (action: (view: EditorView) => void) => (view: EditorView) => {
 
 export const languageKeymap = keymap.of([
   { key: 'F12', run: command(goToDefinitionAtCursor) },
+  {
+    key: 'Shift-F12',
+    run: command((view) => view.state.facet(languageContext)?.references(view, view.state.selection.main.head))
+  },
   { key: 'Mod-k Mod-i', run: command((view) => void showCardAt(view, view.state.selection.main.head)) },
   { key: 'F8', run: command((view) => moveToProblem(view, 1)) },
   { key: 'Shift-F8', run: command((view) => moveToProblem(view, -1)) }

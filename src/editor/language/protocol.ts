@@ -27,7 +27,16 @@ const LANGUAGE_IDS: Record<string, string> = {
   toml: 'toml',
   kt: 'kotlin',
   kts: 'kotlin',
-  swift: 'swift'
+  swift: 'swift',
+  json: 'json',
+  jsonc: 'jsonc',
+  css: 'css',
+  scss: 'scss',
+  less: 'less',
+  html: 'html',
+  htm: 'html',
+  yaml: 'yaml',
+  yml: 'yaml'
 }
 
 export const languageIdOf = (path: string) => {

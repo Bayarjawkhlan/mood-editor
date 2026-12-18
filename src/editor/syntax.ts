@@ -1,6 +1,12 @@
+import { css } from '@codemirror/lang-css'
+import { html } from '@codemirror/lang-html'
 import { javascript } from '@codemirror/lang-javascript'
+import { json } from '@codemirror/lang-json'
+import { less } from '@codemirror/lang-less'
 import { python } from '@codemirror/lang-python'
 import { rust } from '@codemirror/lang-rust'
+import { sass } from '@codemirror/lang-sass'
+import { yaml } from '@codemirror/lang-yaml'
 import { StreamLanguage } from '@codemirror/language'
 import { kotlin } from '@codemirror/legacy-modes/mode/clike'
 import { swift } from '@codemirror/legacy-modes/mode/swift'
@@ -13,23 +19,38 @@ export const kotlinLanguage = StreamLanguage.define(kotlin)
 export const swiftLanguage = StreamLanguage.define(swift)
 
 export function syntaxFor(languageId: string | null): Extension {
-  if (languageId === 'python') {
-    return python()
+  switch (languageId) {
+    case null:
+      return []
+    case 'python':
+      return python()
+    case 'rust':
+      return rust()
+    case 'toml':
+      return tomlLanguage
+    case 'kotlin':
+      return kotlinLanguage
+    case 'swift':
+      return swiftLanguage
+    case 'json':
+    case 'jsonc':
+      return json()
+    case 'css':
+      return css()
+    case 'scss':
+      return sass()
+    case 'less':
+      return less()
+    case 'html':
+      return html()
+    case 'yaml':
+      return yaml()
+    default:
+      return javascript({ typescript: languageId.startsWith('typescript'), jsx: languageId.endsWith('react') })
   }
-  if (languageId === 'rust') {
-    return rust()
-  }
-  if (languageId === 'toml') {
-    return tomlLanguage
-  }
-  if (languageId === 'kotlin') {
-    return kotlinLanguage
-  }
-  if (languageId === 'swift') {
-    return swiftLanguage
-  }
-  if (languageId === null) {
-    return []
-  }
-  return javascript({ typescript: languageId.startsWith('typescript'), jsx: languageId.endsWith('react') })
+}
+
+// Each editor entry names its language in a meta tag, so the first paint is already highlighted.
+export function entryLanguage(): string | null {
+  return document.querySelector<HTMLMetaElement>('meta[name="mood-language"]')?.content || null
 }

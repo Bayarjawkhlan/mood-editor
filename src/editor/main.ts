@@ -25,16 +25,17 @@ import {
 import { classHighlighter } from '@lezer/highlight'
 import type { TextEdit } from '../diff.ts'
 import { merge3 } from '../merge.ts'
-import type { OpenResult, Position, Range, ServerFeatures, ServerState, TextChange } from '../protocol.ts'
+import type { OpenResult, Position, Range, ReferenceItem, ReferencesResult, ServerFeatures, ServerState, TextChange } from '../protocol.ts'
 import { hideBar, showBar, showSingleFile } from './bars.ts'
 import { Bridge } from './bridge.ts'
 import { mapStoredDiagnostics, setClient, setDiagnostics } from './language/client.ts'
 import { completionFeatures } from './language/completion-extension.tsx'
-import { languageFeatures, languageKeymap } from './language/extensions.tsx'
-import { toOffset, uriFromPath } from './language/protocol.ts'
+import { languageFeatures, languageKeymap, showMessage } from './language/extensions.tsx'
+import { toOffset, toPosition, uriFromPath } from './language/protocol.ts'
 import type { DefinitionTarget } from './language/types.ts'
 import { closePeek, showPeek } from './peek.ts'
-import { syntaxFor } from './syntax.ts'
+import { closeReferences, showReferences } from './references.ts'
+import { entryLanguage, syntaxFor } from './syntax.ts'
 import { applyTypography } from './theme.ts'
 
 const outside = Annotation.define<boolean>()
@@ -48,7 +49,14 @@ const UNTRUSTED: Record<string, string | null> = {
   rust: 'no build scripts, proc macros or clippy',
   toml: null,
   kotlin: 'highlighting, ktfmt and ktlint only',
-  swift: 'highlighting, swift-format and SwiftLint only'
+  swift: 'highlighting, swift-format and SwiftLint only',
+  json: 'no project formatter',
+  jsonc: 'no project formatter',
+  yaml: 'no project formatter',
+  css: 'no Tailwind or project formatter',
+  scss: 'no Tailwind or project formatter',
+  less: 'no Tailwind or project formatter',
+  html: 'no Tailwind or project formatter'
 }
 
 // Orca waits 1 s for the flush before a save; formatting gets most of it.
@@ -86,7 +94,7 @@ const view = new EditorView({
       crosshairCursor(),
       highlightActiveLine(),
       highlightSelectionMatches(),
-      language.of([]),
+      language.of(syntaxFor(entryLanguage())),
       features.of(completionFeatures({ path: '', project: '', documents: () => [] })),
       languageKeymap,
       keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, indentWithTab]),
@@ -181,6 +189,7 @@ function onOpened(result: OpenResult): void {
   if (result.mode === 'single-file') {
     opened = null
     setClient(null)
+    closeReferences()
     view.dispatch({
       effects: [
         ...(result.languageId ? [language.reconfigure(syntaxFor(result.languageId))] : []),
@@ -212,7 +221,7 @@ function onOpened(result: OpenResult): void {
     effects: [
       language.reconfigure(syntaxFor(result.languageId)),
       features.reconfigure([
-        languageFeatures(result.path, reveal),
+        languageFeatures(result.path, reveal, (_view, pos) => void findReferences(pos)),
         completionFeatures({ path: result.path, project: result.root, documents: () => [] })
       ]),
       readOnly.reconfigure(EditorState.readOnly.of(session.readOnly || result.readOnly))
@@ -260,6 +269,39 @@ function reveal(target: DefinitionTarget): void {
       }
     })
     .catch((error: unknown) => console.warn('mood-editor: could not open the definition', error))
+}
+
+async function findReferences(pos: number): Promise<void> {
+  const current = opened
+  if (!current) {
+    return
+  }
+  const word = view.state.wordAt(pos)
+  const name = word ? view.state.sliceDoc(word.from, word.to) : 'this symbol'
+  let result: ReferencesResult | null
+  try {
+    result = await bridge.request<ReferencesResult | null>('textDocument/references', {
+      position: toPosition(view.state.doc, pos),
+      context: { includeDeclaration: true }
+    })
+  } catch (error) {
+    showMessage(view, pos, `Could not find references: ${error instanceof Error ? error.message : String(error)}`)
+    return
+  }
+  showReferences(result ?? { items: [], total: 0, truncated: false }, {
+    name,
+    root: current.root,
+    open: (item) => openReference(item),
+    onClose: () => view.focus()
+  })
+}
+
+function openReference(item: ReferenceItem): void {
+  if (item.path === opened?.path) {
+    revealRange(item.range)
+    return
+  }
+  reveal({ uri: item.uri, path: item.path, range: item.range })
 }
 
 function revealRange(range: Range): void {
