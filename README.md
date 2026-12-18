@@ -4,10 +4,44 @@ An Orca plugin that gives Orca a real code editor: errors and warnings on each l
 panel, hover, go to definition, find references, completion and format on save, through the
 language servers on your machine.
 
-**Status:** Phase 5 (TypeScript, JavaScript, Python with uv, Rust, TOML, Kotlin, Swift, JSON, CSS,
-SCSS, Less, HTML, YAML and Tailwind; Problems panel, status bar item, find references). There is no
-rename and there are no code actions or quick fixes. See `docs/mood-editor-plan-review-design.md`
-for the design decisions.
+**Status:** Phase 6, ready for a first install (TypeScript, JavaScript, Python with uv, Rust, TOML,
+Kotlin, Swift, JSON, CSS, SCSS, Less, HTML, YAML and Tailwind; Problems panel, status bar item, find
+references). Every part is tested against the real language servers, but not yet inside Orca: see
+[First run in Orca](#first-run-in-orca) and [Known limits](#known-limits). See
+`docs/mood-editor-plan-review-design.md` for the design decisions.
+
+## Install
+
+Needs the Orca desktop app 1.4.257 or newer with plugins turned on (Settings → Plugins → **Turn on
+plugins**). The editor runs in an isolated frame, so browser clients open these files in Source.
+Install the language servers you want from [Toolchain](#toolchain); a missing one shows its install
+command in the tab.
+
+From Git:
+
+```sh
+orca plugin install https://github.com/Bayarjawkhlan/mood-editor --approve <fingerprint>
+```
+
+Run it once without `--approve`: Orca stops with `approval_required`, lists the access the plugin
+asks for (it runs its own worker and opens files in your workspaces) and prints the command again
+with the fingerprint, which is bound to this version and its files. Orca installs the newest
+`vX.Y.Z` tag, or else the default branch; add `@<tag-or-branch>` after the repository
+(`Bayarjawkhlan/mood-editor@v1`) to pick another. `orca plugin update` keeps it current.
+
+From a folder, for development:
+
+```sh
+git clone https://github.com/Bayarjawkhlan/mood-editor && cd mood-editor
+orca plugin dev load .                     # prints the --approve command to re-run
+orca plugin dev load . --approve <fingerprint>
+orca plugin logs local.mood-editor         # the worker's log
+orca plugin dev unload .                   # remove it again
+```
+
+A development folder loads as `local.mood-editor` and takes over from an installed copy. Settings →
+Plugins → **Development folders…** does the same without a terminal. `editor/dist` is committed, so
+neither way needs `pnpm install` or a build.
 
 ## What a Mood tab does
 
@@ -154,15 +188,19 @@ a login shell, so the worker adds nvm's default Node, `~/Library/pnpm/bin`, `~/.
 
 | Tool | Install |
 | --- | --- |
+| Node (for the npm servers) | nvm's default Node, Homebrew's `node`, or any Node on PATH |
 | TypeScript, JavaScript | `npm i -g typescript-language-server typescript@6` |
 | ESLint | `npm i -g vscode-langservers-extracted` (the project brings `eslint`) |
 | oxlint | the project's `oxlint`, or `npm i -g oxlint` |
 | Formatters | the project's own `oxfmt`, `@biomejs/biome` or `prettier` |
 | Python | `npm i -g pyright` (pyright-langserver), with the project's `.venv` from `uv sync` |
+| uv | `curl -LsSf https://astral.sh/uv/install.sh \| sh` (or `brew install uv`) |
 | Ruff | `uv tool install ruff`, or the project's own `ruff` in `.venv` |
+| rustup | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
 | Rust | `rustup component add rust-analyzer clippy rustfmt rust-src` |
 | TOML | `brew install taplo` |
-| Kotlin | `brew install JetBrains/utils/kotlin-lsp`, and a JDK 17 or newer for Gradle |
+| Kotlin | `brew install JetBrains/utils/kotlin-lsp` |
+| JDK for Gradle import | `brew install --cask zulu@17` (any JDK 17 or newer) |
 | ktfmt, ktlint | `brew install ktfmt ktlint` |
 | Swift | Xcode (`xcrun sourcekit-lsp`, `xcrun swift-format`) |
 | SwiftLint | `brew install swiftlint` |
@@ -170,6 +208,9 @@ a login shell, so the worker adds nvm's default Node, `~/Library/pnpm/bin`, `~/.
 | JSON, CSS, SCSS, Less, HTML | `npm i -g vscode-langservers-extracted` |
 | YAML | `npm i -g yaml-language-server` |
 | Tailwind | `npm i -g @tailwindcss/language-server` (with the project's `tailwindcss`; for Tailwind 4 without it, the server's bundled copy) |
+| Running the tests | `npm i -g eslint oxlint prettier` as well: the tests link them into their fixture projects |
+
+A test skips the part whose tool is missing and prints `skipped` with the reason.
 
 `typescript@6` is the fallback when a project has no `typescript` of its own; TypeScript 7 ships
 no `tsserver.js`.
@@ -183,6 +224,67 @@ IntelliJ does; `gradle --stop` stops it.
 installed; the tab then says to run `rustup component add rust-analyzer`. `rust-src` is what
 Cmd+Click into the standard library opens.
 
+## Known limits
+
+- No rename, and no code actions or quick fixes.
+- Local workspaces only. A file on an SSH host or a paired machine opens in single-file mode (highlighting only), as do files over 2 MB or 50,000 lines.
+- The Orca desktop app only: browser clients open these files in Source.
+- Only one plugin can claim a file extension; another editor plugin for `.ts`, `.py` and the rest
+  clashes with this one.
+- A Mood tab has 700 ms to format before Orca saves (Orca waits 1 s for the tab). A formatter past
+  that is skipped and the file saves as typed; the next save tries again. ktfmt starts a JVM, about
+  0.4 s on an idle Mac, so a busy machine can miss it. A Source tab's save hook has 1.6 s.
+- The Problems panel lists open files only, except rust-analyzer's workspace-wide clippy run.
+- Kotlin, Swift and Tailwind need the repo to be trusted, and a Kotlin project's first Gradle import
+  needs the network and takes minutes.
+- All of it is tested against the real language servers through Orca's test host, not inside the
+  Orca window. These still need a person in Orca (the checklist below covers them):
+  - Phase 0: a type error in a `.tsx` file is underlined within 2 s and hover shows it; how long
+    locating takes in a large repo (`locate (...) in N ms` in the log).
+  - Phase 1: format on save inside Orca's 1 s flush wait, and undo after it; Cmd+Click opening
+    another file in its own tab; completion with auto-import; the trust prompt, once per repo.
+  - Phase 2: a wrong import and a type error in a uv project; Cmd+Click into an installed package
+    opens a read-only peek.
+  - Phase 3: in `mood-code/apps/desktop/src-tauri`, Cmd+Click into a `tauri` crate item and a
+    clippy warning after a save.
+  - Phase 4: an Android Kotlin file and an iOS Swift file show errors and Cmd+Click works; the
+    Xcode `buildServer.json` notice.
+  - Phase 5: clicking a problem in the Problems panel, the status bar item and its restart, the
+    references list, Orca's theme colours in light and dark, Tailwind completion.
+  - Phase 6: an install from Git into a fresh Orca profile.
+
+## First run in Orca
+
+About 10 minutes. Keep `orca plugin logs local.mood-editor` open in a terminal; each step that
+fails leaves a line there.
+
+1. Load: `orca plugin dev load ~/Documents/projects/mood-editor`, then re-run the command it prints
+   with `--approve <fingerprint>`.
+2. TypeScript, in mood-code: open a `.tsx` file and pick the **Mood Editor** tab beside Source. It is
+   highlighted at once. Answer **Allow** to the trust question. Type `const n: number = 'x'`: a red
+   underline within 2 s, and hover shows the message. Cmd+Click an import from another file: it
+   opens in its own tab. Shift+F12 on a symbol lists its references. Break the indentation and press
+   Cmd+S: it saves formatted, and Cmd+Z undoes the format.
+3. Problems panel (right sidebar): the error from step 2 is listed, and clicking it jumps to the
+   line. The **Mood** status bar item shows `TS ✓`; pressing it restarts the servers.
+4. Python, in a uv project: `import nothere` and `x: int = "a"` both show. Cmd+Click an installed
+   package's import opens a read-only peek. Cmd+S formats with Ruff.
+5. Rust, in `mood-code/apps/desktop/src-tauri`: allow the repo; the status line shows
+   `indexing N%`. Cmd+Click a `tauri::` item opens a peek into `~/.cargo/registry`. Write
+   `if v.len() == 0 {}` and save: clippy's `len_zero` warning appears. In `Cargo.toml`, a broken
+   table header is a Taplo error.
+6. Kotlin, in an Android project: before you allow the repo, ktlint warns about `fun   f( )`; after
+   you allow it, the first Gradle import takes minutes, then `val s: Int = "x"` is an error and
+   Cmd+Click works. Cmd+S formats with ktfmt.
+7. Swift, in an iOS project: without a `buildServer.json` the tab shows the command that writes one.
+   Run it, allow the repo, and `let s: Int = "x"` is an error; Cmd+Click works; Cmd+S formats with
+   swift-format.
+8. JSON, CSS, YAML: a trailing comma in `package.json`, `colr: red` in a `.css` file and an unknown
+   key in `.github/workflows/*.yml` each show a problem. In a Tailwind project, `class="bg-` offers
+   completions.
+9. Switch Orca between light and dark: the tab, hover cards and completion list follow.
+10. Remove it: `orca plugin dev unload ~/Documents/projects/mood-editor`.
+
 ## Develop
 
 ```sh
@@ -191,7 +293,17 @@ pnpm build            # bundles src/editor into editor/dist (committed: Orca doe
 pnpm typecheck
 pnpm test             # orca plugin test .
 orca plugin validate .
+orca plugin check .   # renders the Problems panel and checks each editor entry
 orca plugin dev watch .   # loads the folder into Orca, streams logs, reloads on save
 ```
 
 Run `pnpm watch` beside `orca plugin dev watch .` while editing the frame code.
+
+An install from Git copies every tracked file, and Orca has no ignore list for installs, so keep
+build output, caches and fixtures out of Git. `tests/ship.test.ts` holds the tracked files to
+Orca's limits (2,000 files, 50 MiB, 10 MiB per entry, 1 MiB per transpiled `.ts`) and checks that
+the worker and the panel import nothing from npm. The plugin is 85 files and 3.2 MiB today.
+
+`editor/dist/main.js.map` (1.5 MiB) ships on purpose. The bundle is minified, so without the map a
+frame error in an installed copy points at `main.js:1`; with it, DevTools (`orca plugin dev
+inspect`) shows the line in `src/editor`. It holds no source text and no absolute paths.
