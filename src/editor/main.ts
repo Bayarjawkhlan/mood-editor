@@ -42,6 +42,13 @@ const language = new Compartment()
 const features = new Compartment()
 const readOnly = new Compartment()
 
+// What a tab goes without until its repo is trusted; null when trust changes nothing.
+const UNTRUSTED: Record<string, string | null> = {
+  python: 'global Python',
+  rust: 'no build scripts, proc macros or clippy',
+  toml: null
+}
+
 // Orca waits 1 s for the flush before a save; formatting gets most of it.
 const FORMAT_BUDGET_MS = 800
 
@@ -50,7 +57,7 @@ const lineBreak = session.value.includes('\r\n') ? '\r\n' : '\n'
 
 const status = document.getElementById('status') as HTMLElement
 
-const servers = new Map<string, { state: ServerState; detail?: string }>()
+const servers = new Map<string, { state: ServerState; detail?: string; progress?: string }>()
 let serverFeatures: ServerFeatures | null = null
 let opened: Extract<OpenResult, { mode: 'language' }> | null = null
 
@@ -103,8 +110,8 @@ const view = new EditorView({
 const bridge = new Bridge(() => view.state.sliceDoc(), {
   opened: onOpened,
   diagnostics: (items) => setDiagnostics(items),
-  status: (server, state, detail, next) => {
-    servers.set(server, { state, ...(detail ? { detail } : {}) })
+  status: (server, state, detail, next, progress) => {
+    servers.set(server, { state, ...(detail ? { detail } : {}), ...(progress ? { progress } : {}) })
     if (next) {
       serverFeatures = next
     } else if (server === opened?.server && state !== 'ready') {
@@ -230,7 +237,7 @@ function askTrust(): void {
     hideBar('trust')
     void bridge.answerTrust(allow).catch((error: unknown) => console.warn('mood-editor: trust failed', error))
   }
-  showBar('trust', "Allow this repo to run its own tools (TypeScript, ESLint, formatters, the project's Python)?", [
+  showBar('trust', "Allow this repo to run its own tools (TypeScript, ESLint, formatters, the project's Python, Cargo build scripts, proc macros and clippy)?", [
     { label: 'Allow', run: () => answer(true), primary: true },
     { label: 'Not now', run: () => answer(false) }
   ])
@@ -264,9 +271,9 @@ function renderStatus(): void {
   if (!opened) {
     return
   }
-  const parts = [...servers].map(([server, { state }]) => `${server}: ${state}`)
-  const fallback = opened.languageId === 'python' ? 'global Python' : 'global TypeScript'
-  const trust = opened.trust === 'allow' ? '' : ` · ${fallback} (repo not trusted)`
+  const parts = [...servers].map(([server, { state, progress }]) => `${server}: ${progress ?? state}`)
+  const fallback = opened.languageId in UNTRUSTED ? UNTRUSTED[opened.languageId] : 'global TypeScript'
+  const trust = opened.trust === 'allow' || fallback === null ? '' : ` · ${fallback} (repo not trusted)`
   status.textContent = (parts.join(' · ') || opened.server) + trust
   const worst = [...servers.values()].find((entry) => entry.state === 'failed' || entry.state === 'missing')
   status.dataset.state = worst?.state ?? servers.get(opened.server)?.state ?? 'starting'

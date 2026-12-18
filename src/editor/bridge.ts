@@ -28,7 +28,7 @@ export const MAX_FILE_LINES = 50_000
 export type BridgeEvents = {
   opened(result: OpenResult): void
   diagnostics(items: DiagnosticItem[]): void
-  status(server: string, state: ServerState, detail?: string, features?: ServerFeatures): void
+  status(server: string, state: ServerState, detail?: string, features?: ServerFeatures, progress?: string): void
   reveal(range: Range): void
   trusted(trust: TrustState): void
 }
@@ -52,8 +52,8 @@ export class Bridge {
     orca.plugin.on('diagnostics', ({ fileId, items }) => {
       this.deliver(fileId, () => events.diagnostics(items))
     })
-    orca.plugin.on('status', ({ fileId, server, state, detail, features }) => {
-      this.deliver(fileId, () => events.status(server, state, detail, features))
+    orca.plugin.on('status', ({ fileId, server, state, detail, features, progress }) => {
+      this.deliver(fileId, () => events.status(server, state, detail, features, progress))
     })
     orca.plugin.on('reveal', ({ fileId, range }) => {
       this.deliver(fileId, () => events.reveal(range))

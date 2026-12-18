@@ -22,7 +22,9 @@ const LANGUAGE_IDS: Record<string, string> = {
   cjs: 'javascript',
   jsx: 'javascriptreact',
   py: 'python',
-  pyi: 'python'
+  pyi: 'python',
+  rs: 'rust',
+  toml: 'toml'
 }
 
 export const languageIdOf = (path: string) => {
