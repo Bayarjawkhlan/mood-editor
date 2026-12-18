@@ -46,7 +46,9 @@ const readOnly = new Compartment()
 const UNTRUSTED: Record<string, string | null> = {
   python: 'global Python',
   rust: 'no build scripts, proc macros or clippy',
-  toml: null
+  toml: null,
+  kotlin: 'highlighting, ktfmt and ktlint only',
+  swift: 'highlighting, swift-format and SwiftLint only'
 }
 
 // Orca waits 1 s for the flush before a save; formatting gets most of it.
@@ -226,6 +228,11 @@ function onOpened(result: OpenResult): void {
   } else {
     hideBar('trust')
   }
+  if (result.notice) {
+    showBar('notice', result.notice, [{ label: 'Dismiss', run: () => hideBar('notice') }])
+  } else {
+    hideBar('notice')
+  }
   if (result.reveal) {
     revealRange(result.reveal)
   }
@@ -237,15 +244,16 @@ function askTrust(): void {
     hideBar('trust')
     void bridge.answerTrust(allow).catch((error: unknown) => console.warn('mood-editor: trust failed', error))
   }
-  showBar('trust', "Allow this repo to run its own tools (TypeScript, ESLint, formatters, the project's Python, Cargo build scripts, proc macros and clippy)?", [
+  showBar('trust', "Allow this repo to run its own tools (TypeScript, ESLint, formatters, the project's Python, Cargo build scripts, proc macros and clippy, Gradle builds, Swift packages)?", [
     { label: 'Allow', run: () => answer(true), primary: true },
     { label: 'Not now', run: () => answer(false) }
   ])
 }
 
 function reveal(target: DefinitionTarget): void {
+  // A jar entry has no file: URI of its own; the worker reads it from the server's.
   void bridge
-    .navigate(uriFromPath(target.path), target.range)
+    .navigate(target.uri.startsWith('file:') ? uriFromPath(target.path) : target.uri, target.range)
     .then((result) => {
       if (result?.opened === 'peek') {
         showPeek(result, () => view.focus())
@@ -271,7 +279,7 @@ function renderStatus(): void {
   if (!opened) {
     return
   }
-  const parts = [...servers].map(([server, { state, progress }]) => `${server}: ${progress ?? state}`)
+  const parts = [...servers].map(([server, { state, progress }]) => `${server}: ${state === 'untrusted' ? 'off' : (progress ?? state)}`)
   const fallback = opened.languageId in UNTRUSTED ? UNTRUSTED[opened.languageId] : 'global TypeScript'
   const trust = opened.trust === 'allow' || fallback === null ? '' : ` · ${fallback} (repo not trusted)`
   status.textContent = (parts.join(' · ') || opened.server) + trust

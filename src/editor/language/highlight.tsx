@@ -2,6 +2,7 @@ import { javascriptLanguage, jsxLanguage, tsxLanguage, typescriptLanguage } from
 import { pythonLanguage } from '@codemirror/lang-python'
 import { rustLanguage } from '@codemirror/lang-rust'
 import { classHighlighter, highlightCode } from '@lezer/highlight'
+import { kotlinLanguage, swiftLanguage } from '../syntax.ts'
 import type { ReactNode } from 'react'
 
 const PARSERS = {
@@ -16,7 +17,10 @@ const PARSERS = {
   python: pythonLanguage.parser,
   py: pythonLanguage.parser,
   rust: rustLanguage.parser,
-  rs: rustLanguage.parser
+  rs: rustLanguage.parser,
+  kotlin: kotlinLanguage.parser,
+  kt: kotlinLanguage.parser,
+  swift: swiftLanguage.parser
 }
 
 // mood-code highlights with Shiki; the editor's own Lezer grammar and token classes are enough

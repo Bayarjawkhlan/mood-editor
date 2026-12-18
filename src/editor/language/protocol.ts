@@ -24,7 +24,10 @@ const LANGUAGE_IDS: Record<string, string> = {
   py: 'python',
   pyi: 'python',
   rs: 'rust',
-  toml: 'toml'
+  toml: 'toml',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  swift: 'swift'
 }
 
 export const languageIdOf = (path: string) => {
@@ -36,7 +39,16 @@ export const languageIdOf = (path: string) => {
 // Each segment is encoded the way VS Code does, so `#`, `?`, `%` and spaces in a folder name survive the round trip.
 export const uriFromPath = (path: string) => `file://${path.split('/').map(encodeURIComponent).join('/')}`
 
+// A file inside a jar (kotlin-lsp's library sources) reads as `/…/x-sources.jar!/kotlin/Foo.kt`.
 export const pathFromUri = (uri: string) => {
+  const jar = /^jar:(?:file:)?\/+([^!]+)!\/(.+)$/.exec(uri)
+  if (jar) {
+    try {
+      return `/${decodeURIComponent(jar[1])}!/${decodeURIComponent(jar[2])}`
+    } catch {
+      return null
+    }
+  }
   if (!uri.startsWith('file://')) return null
   try {
     return decodeURIComponent(uri.slice('file://'.length))
