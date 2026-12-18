@@ -185,6 +185,40 @@ function readText(file: string): string {
   }
 }
 
+const GRADLE_SETTINGS = ['settings.gradle.kts', 'settings.gradle']
+const GRADLE_BUILDS = ['build.gradle.kts', 'build.gradle']
+
+// Gradle imports a whole build from its settings file, so kotlin-lsp starts at the topmost one;
+// an included build's own settings file would split the build into two servers.
+export function gradleRoot(workspaceRoot: string, file: string): string {
+  const folders = foldersBetween(workspaceRoot, file)
+  const settings = folders.find((dir) => GRADLE_SETTINGS.some((name) => existsSync(join(dir, name))))
+  if (settings) {
+    return settings
+  }
+  const build = [...folders].reverse().find((dir) => GRADLE_BUILDS.some((name) => existsSync(join(dir, name))))
+  return build ?? workspaceRoot
+}
+
+// sourcekit-lsp reads a package from its Package.swift and an Xcode project through the
+// buildServer.json beside it, so the nearest folder holding either is the root.
+export function swiftRoot(workspaceRoot: string, file: string): string {
+  const folders = foldersBetween(workspaceRoot, file).reverse()
+  return folders.find((dir) => existsSync(join(dir, 'Package.swift')) || xcodeProjects(dir).length > 0) ?? workspaceRoot
+}
+
+// Workspaces first: `xcode-build-server config` wants the workspace when a project has one.
+export function xcodeProjects(dir: string): string[] {
+  try {
+    const names = readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && /\.(xcworkspace|xcodeproj)$/.test(entry.name))
+      .map((entry) => entry.name)
+    return [...names.filter((name) => name.endsWith('.xcworkspace')), ...names.filter((name) => name.endsWith('.xcodeproj'))]
+  } catch {
+    return []
+  }
+}
+
 export function projectTypescript(root: string, file: string): string | null {
   for (const dir of foldersBetween(root, file).reverse()) {
     const lib = join(dir, 'node_modules/typescript/lib')

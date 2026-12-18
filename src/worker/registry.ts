@@ -5,6 +5,7 @@ import { basename, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { TextEdit } from '../diff.ts'
 import type { DiagnosticItem, ServerFeatures, ServerState, Severity, TextChange } from '../protocol.ts'
+import { type SaveLinter, runSaveLinter, saveLintersFor } from './lint.ts'
 import { LspConnection } from './lsp/connection.ts'
 import { type ServerContext, type ServerDef, lintersFor } from './lsp/servers.ts'
 import { applyChanges } from './text.ts'
@@ -63,6 +64,11 @@ type Doc = {
   // Pulled and pushed diagnostics are kept apart: rust-analyzer answers pulls with its own
   // and pushes clippy's.
   diagnostics: Map<Server, { pull?: DiagnosticItem[]; push?: DiagnosticItem[] }>
+  saveLinters: SaveLinter[]
+  lints: Map<string, DiagnosticItem[]>
+  lintStatus: Map<string, StatusPost>
+  // Only the latest run's findings land; an older one finishing late is dropped.
+  lintRun: number
   postTimer: ReturnType<typeof setTimeout> | null
 }
 
@@ -164,6 +170,10 @@ export class Registry {
         opened: new Set(),
         files: new Set(),
         diagnostics: new Map(),
+        saveLinters: [],
+        lints: new Map(),
+        lintStatus: new Map(),
+        lintRun: 0,
         postTimer: null
       }
       this.docs.set(uri, doc)
@@ -173,6 +183,9 @@ export class Registry {
     for (const server of doc.servers) {
       server.lastUsed = Date.now()
       this.options.post.status(panel, fileId, this.statusOf(server))
+    }
+    for (const status of doc.lintStatus.values()) {
+      this.options.post.status(panel, fileId, status)
     }
     const items = this.mergedDiagnostics(doc)
     if (items.length > 0) {
@@ -403,8 +416,66 @@ export class Registry {
       doc.servers.push(server)
       this.sendOpen(server, doc)
     }
-    if (doc.servers.some((server) => server.def.didSave)) {
+    doc.saveLinters = saveLintersFor(context)
+    doc.lints.clear()
+    doc.lintStatus.clear()
+    if (doc.servers.some((server) => server.def.didSave) || doc.saveLinters.length > 0) {
       this.watch(doc)
+    }
+    this.lint(doc)
+  }
+
+  // Save linters read the file on disk, so they run when the tab opens and after each save.
+  private lint(doc: Doc): void {
+    if (doc.saveLinters.length === 0) {
+      return
+    }
+    const run = ++doc.lintRun
+    const context: ServerContext = {
+      workspaceRoot: doc.workspaceRoot,
+      root: doc.main.root(doc.workspaceRoot, doc.path),
+      file: doc.path,
+      path: this.options.path,
+      trusted: doc.trusted
+    }
+    const current = () => this.docs.get(doc.uri) === doc && doc.lintRun === run
+    for (const linter of doc.saveLinters) {
+      const command = linter.command(context)
+      if ('missing' in command) {
+        this.setLintStatus(doc, linter, { server: linter.name, state: 'missing', detail: command.missing })
+        continue
+      }
+      if (!doc.lintStatus.has(linter.id)) {
+        this.setLintStatus(doc, linter, { server: linter.name, state: 'starting' })
+      }
+      runSaveLinter(linter, command, context)
+        .then((items) => {
+          if (!current()) {
+            return
+          }
+          doc.lints.set(linter.id, items)
+          this.setLintStatus(doc, linter, { server: linter.name, state: 'ready' })
+          this.schedulePost(doc)
+        })
+        .catch((error: Error) => {
+          if (!current()) {
+            return
+          }
+          this.options.log(`[${linter.id}] ${error.message}`)
+          doc.lints.delete(linter.id)
+          this.setLintStatus(doc, linter, { server: linter.name, state: 'failed', detail: error.message })
+          this.schedulePost(doc)
+        })
+    }
+  }
+
+  private setLintStatus(doc: Doc, linter: SaveLinter, status: StatusPost): void {
+    doc.lintStatus.set(linter.id, status)
+    for (const fileId of doc.files) {
+      const file = this.files.get(fileId)
+      if (file) {
+        this.options.post.status(file.panel, fileId, status)
+      }
     }
   }
 
@@ -466,6 +537,7 @@ export class Registry {
               server.connection.notify('textDocument/didSave', { textDocument: { uri: doc.uri } })
             }
           }
+          this.lint(doc)
         }, SAVE_SETTLE_MS)
       )
     }
@@ -574,7 +646,7 @@ export class Registry {
   private serverFor(def: ServerDef, context: ServerContext, trustKey: string): Server {
     const key = `${def.id}\0${context.root}`
     const existing = this.servers.get(key)
-    if (existing && (existing.state === 'starting' || existing.state === 'ready')) {
+    if (existing && (existing.state === 'starting' || existing.state === 'ready' || existing.state === 'untrusted')) {
       return existing
     }
     if (existing && existing.restartTimer) {
@@ -594,10 +666,12 @@ export class Registry {
     return server
   }
 
-  // The cap counts main servers; a repo's linters stop with the files they lint. The one used
-  // least recently goes first, and its tabs reopen through ping's unknown list.
+  // The cap counts main servers with a process; a repo's linters stop with the files they lint.
+  // The one used least recently goes first, and its tabs reopen through ping's unknown list.
   private evictFor(key: string): void {
-    const live = [...this.servers.values()].filter((server) => server.key !== key && server.def.role === 'main')
+    const live = [...this.servers.values()].filter(
+      (server) => server.key !== key && server.def.role === 'main' && server.state !== 'missing' && server.state !== 'untrusted'
+    )
     while (live.length >= this.options.maxServers) {
       live.sort((a, b) => a.lastUsed - b.lastUsed)
       const victim = live.shift() as Server
@@ -626,6 +700,11 @@ export class Registry {
       progress: new Map(),
       progressTimer: null
     }
+    if (def.needsTrust && !context.trusted) {
+      server.state = 'untrusted'
+      server.detail = `${def.name} starts once you allow this repo to run its own tools.`
+      return server
+    }
     const command = def.command(server.context)
     if ('missing' in command) {
       server.state = 'missing'
@@ -635,7 +714,7 @@ export class Registry {
     }
     const child = spawn(command.command, command.args, {
       cwd: context.root,
-      env: { ...process.env, PATH: this.options.path },
+      env: { ...process.env, PATH: this.options.path, ...def.env?.(server.context) },
       // Its own process group, so stopping it also stops the tsserver it starts.
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe']
@@ -880,8 +959,17 @@ export class Registry {
     }, DIAGNOSTICS_DELAY_MS)
   }
 
+  // kotlin-lsp both pushes and answers pulls with the same items, so equal items count once.
   private mergedDiagnostics(doc: Doc): DiagnosticItem[] {
-    const all = [...doc.diagnostics.values()].flatMap((entry) => [...(entry.pull ?? []), ...(entry.push ?? [])])
+    const seen = new Set<string>()
+    const all = [
+      ...[...doc.diagnostics.values()].flatMap((entry) => [...(entry.pull ?? []), ...(entry.push ?? [])]),
+      ...[...doc.lints.values()].flat()
+    ].filter((item) => {
+      const { start, end } = item.range
+      const key = `${start.line}:${start.character}:${end.line}:${end.character}:${item.severity}:${item.message}`
+      return !seen.has(key) && !!seen.add(key)
+    })
     if (all.length <= MAX_DIAGNOSTICS) {
       return all
     }

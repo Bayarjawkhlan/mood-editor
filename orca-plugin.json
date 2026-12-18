@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mood-editor",
   "name": "Mood Editor",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A code editor with language servers: errors on each line, hover, go to definition, completion and format on save.",
   "engines": {
     "orca": ">=1.4.257"
@@ -39,6 +39,20 @@
         "extensions": [".toml"],
         "entry": "editor/index.html",
         "frame": "isolated"
+      },
+      {
+        "id": "kotlin",
+        "title": "Mood Editor",
+        "extensions": [".kt", ".kts"],
+        "entry": "editor/index.html",
+        "frame": "isolated"
+      },
+      {
+        "id": "swift",
+        "title": "Mood Editor",
+        "extensions": [".swift"],
+        "entry": "editor/index.html",
+        "frame": "isolated"
       }
     ],
     "hooks": [{ "event": "editor.save.before" }],
@@ -60,7 +74,7 @@
       {
         "key": "formatOnSave",
         "title": "Format on save",
-        "description": "Python with Ruff, Rust with rustfmt, TOML with Taplo. TypeScript with the project's oxfmt, Biome or Prettier in a trusted repo, else the language server.",
+        "description": "Python with Ruff, Rust with rustfmt, TOML with Taplo, Kotlin with ktfmt, Swift with swift-format. TypeScript with the project's oxfmt, Biome or Prettier in a trusted repo, else the language server.",
         "type": "boolean",
         "default": true
       },

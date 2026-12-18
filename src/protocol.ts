@@ -33,12 +33,15 @@ export type OpenResult =
       // False when the worker read different text than the tab holds, so the tab uploads its own.
       synced: boolean
       reveal?: Range
+      // Something the person must do for full features, such as giving an Xcode project a buildServer.json.
+      notice?: string
     }
   | { mode: 'single-file'; reason: SingleFileReason; candidates: string[]; languageId?: string }
 
 export type SingleFileReason = 'tie' | 'not-found' | 'search-limit' | 'no-server' | 'too-large' | 'not-local'
 
-export type ServerState = 'starting' | 'ready' | 'stopped' | 'missing' | 'failed'
+// `untrusted`: the server runs the repo's own code (Gradle scripts, SwiftPM manifests), so it waits for trust.
+export type ServerState = 'starting' | 'ready' | 'stopped' | 'missing' | 'failed' | 'untrusted'
 
 export type ServerFeatures = {
   completion: { triggers: string[]; resolve: boolean } | null

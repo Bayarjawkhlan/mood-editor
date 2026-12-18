@@ -33,8 +33,9 @@ export function isInside(file: string, folder: string): boolean {
 
 const INSTALLED_DIRS = new Set(['node_modules', 'site-packages', '.venv'])
 
-// Installed packages, virtualenvs, Python's stdlib, TypeScript's own declarations, crate sources
-// and Rust's standard library are not the person's code to edit.
+// Installed packages, virtualenvs, Python's stdlib, TypeScript's own declarations, crate sources,
+// Rust's standard library, Gradle and Maven caches, SwiftPM checkouts and Xcode's SDKs and
+// toolchains are not the person's code to edit.
 export function isReadOnlyPath(file: string, workspace: LocalWorkspace | undefined): boolean {
   if (!workspace) {
     return true
@@ -45,7 +46,10 @@ export function isReadOnlyPath(file: string, workspace: LocalWorkspace | undefin
     /(^|\/)typescript\/lib\/lib\.[^/]*\.d\.ts$/.test(file) ||
     /\/lib\/python\d+(\.\d+)?t?\//.test(file) ||
     /\/\.cargo\/(registry\/src|git\/checkouts)\//.test(file) ||
-    /\/lib\/rustlib\/src\//.test(file)
+    /\/lib\/rustlib\/src\//.test(file) ||
+    /\/\.gradle\/caches\/|\/\.m2\/repository\//.test(file) ||
+    /\/\.build\/checkouts\/|\/SourcePackages\/checkouts\//.test(file) ||
+    /\.app\/Contents\/Developer\/|\/Library\/Developer\/(CommandLineTools|Toolchains)\//.test(file)
   )
 }
 

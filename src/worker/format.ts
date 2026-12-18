@@ -2,18 +2,20 @@ import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
 import { dirname, extname, join } from 'node:path'
 import { type TextEdit, textEdits } from '../diff.ts'
-import { findExecutable } from './env.ts'
+import { findExecutable, xcrunFind } from './env.ts'
 import { ruffBinary } from './lsp/servers.ts'
 import { cargoEdition, foldersBetween } from './roots.ts'
 
 export type ProjectFormatter = {
-  kind: 'oxfmt' | 'biome' | 'prettier' | 'ruff' | 'rustfmt' | 'taplo'
+  kind: 'oxfmt' | 'biome' | 'prettier' | 'ruff' | 'rustfmt' | 'taplo' | 'ktfmt' | 'swift-format'
   bin: string
   cwd: string
   edition?: string
+  // swift-format's configuration as JSON, when the project has no .swift-format of its own.
+  config?: string
 }
 
-type ScriptFormatter = Exclude<ProjectFormatter['kind'], 'ruff' | 'rustfmt' | 'taplo'>
+type ScriptFormatter = Exclude<ProjectFormatter['kind'], 'ruff' | 'rustfmt' | 'taplo' | 'ktfmt' | 'swift-format'>
 
 const PYTHON_EXTENSIONS = ['.py', '.pyi']
 
@@ -126,6 +128,11 @@ export function formatterArgs(formatter: ProjectFormatter, file: string): string
       return ['--emit', 'stdout', ...(formatter.edition ? ['--edition', formatter.edition] : [])]
     case 'taplo':
       return ['fmt', '-']
+    // Kotlin's own style (4 spaces), which ktlint checks; .editorconfig can override it for both.
+    case 'ktfmt':
+      return ['--kotlinlang-style', '--enable-editorconfig', `--stdin-name=${file}`, '-']
+    case 'swift-format':
+      return ['swift-format', 'format', '--assume-filename', file, ...(formatter.config ? ['--configuration', formatter.config] : []), '-']
   }
 }
 
@@ -182,8 +189,8 @@ export type FormatRequest = {
 export type FormatResult = { edits: TextEdit[]; by: string } | { edits: []; skipped: string }
 
 // One formatter for Mood tabs and the save hook, so both give the same output. A project's own
-// formatter is the repo's code, so it runs only in a trusted repo; ruff, rustfmt and taplo run
-// none, so they always may.
+// formatter is the repo's code, so it runs only in a trusted repo; ruff, rustfmt, taplo, ktfmt
+// and swift-format run none, so they always may.
 export async function formatText(request: FormatRequest): Promise<FormatResult> {
   const formatter = chooseFormatter(request)
   if (formatter) {
@@ -216,7 +223,38 @@ function chooseFormatter(request: FormatRequest): ProjectFormatter | null {
     const bin = findExecutable('taplo', request.path)
     return bin ? { kind: 'taplo', bin, cwd: dirname(request.file) } : null
   }
+  if (extension === '.kt' || extension === '.kts') {
+    const bin = findExecutable('ktfmt', request.path)
+    return bin ? { kind: 'ktfmt', bin, cwd: dirname(request.file) } : null
+  }
+  if (extension === '.swift') {
+    const xcrun = findExecutable('xcrun', request.path)
+    if (!xcrun || !xcrunFind('swift-format', request.path)) {
+      return null
+    }
+    const config = hasSwiftFormatConfig(request.file) ? undefined : swiftFormatConfig(detectIndent(request.text))
+    return { kind: 'swift-format', bin: xcrun, cwd: dirname(request.file), ...(config ? { config } : {}) }
+  }
   return request.trusted ? projectFormatter(request.root, request.file) : null
+}
+
+// swift-format looks for .swift-format from the file's folder up to the filesystem root.
+function hasSwiftFormatConfig(file: string): boolean {
+  for (let dir = dirname(file); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.swift-format'))) {
+      return true
+    }
+    if (dirname(dir) === dir) {
+      return false
+    }
+  }
+}
+
+// Without a config swift-format indents by 2, and Xcode projects mostly use 4. The file's own
+// indentation keeps a save from reindenting every line; the tab's indent unit is always 2.
+export function swiftFormatConfig(indent: { tabSize: number; insertSpaces: boolean }): string {
+  const indentation = indent.insertSpaces ? { spaces: indent.tabSize } : { tabs: 1 }
+  return JSON.stringify({ version: 1, indentation, tabWidth: indent.tabSize })
 }
 
 // The hook gets no editor settings, so it reads the file's own indentation.

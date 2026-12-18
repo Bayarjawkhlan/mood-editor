@@ -2,15 +2,18 @@ import { execFileSync } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { findExecutable } from '../env.ts'
+import { findExecutable, javaHome, xcrunFind } from '../env.ts'
 import {
   foldersBetween,
+  gradleRoot,
   projectTypescript,
   pythonRoot,
   pythonVenv,
   rustRoot,
   sitePackages,
-  typescriptRoot
+  swiftRoot,
+  typescriptRoot,
+  xcodeProjects
 } from '../roots.ts'
 
 export type ServerContext = { workspaceRoot: string; root: string; file: string; path: string; trusted: boolean }
@@ -20,7 +23,8 @@ export type ServerDef = {
   name: string
   // `main` answers hover, definition, completion and formatting; a `linter` only adds diagnostics.
   role: 'main' | 'linter'
-  // A linter runs the repo's own code (config, plugins), so it never starts in an untrusted repo.
+  // The server runs the repo's own code (linter config and plugins, Gradle scripts, SwiftPM
+  // manifests), so it never starts in an untrusted repo.
   needsTrust: boolean
   // Sent textDocument/didSave when the file changes on disk: rust-analyzer runs clippy then.
   didSave?: boolean
@@ -32,6 +36,9 @@ export type ServerDef = {
   command(context: ServerContext): { command: string; args: string[] } | { missing: string }
   initializationOptions(context: ServerContext): unknown
   settings(context: ServerContext): Record<string, unknown>
+  env?(context: ServerContext): Record<string, string>
+  // What the tab shows when the root lacks something the server needs.
+  notice?(root: string): string | null
 }
 
 const SCRIPT_LANGUAGES: Record<string, string> = {
@@ -325,7 +332,76 @@ const taplo: ServerDef = {
   settings: () => ({})
 }
 
-export const SERVERS: ServerDef[] = [typescript, eslint, oxlint, pyright, ruff, rustAnalyzer, taplo]
+const KOTLIN_LSP_INSTALL = 'brew install JetBrains/utils/kotlin-lsp'
+
+// Untrusted, it does not start: with Gradle import off (`buildTools: ""`) it analyses nothing.
+const kotlinLsp: ServerDef = {
+  id: 'kotlin-lsp',
+  name: 'kotlin-lsp',
+  role: 'main',
+  needsTrust: true,
+  install: KOTLIN_LSP_INSTALL,
+  extensions: { '.kt': 'kotlin', '.kts': 'kotlin' },
+  root: gradleRoot,
+  applies: () => true,
+  command({ path }) {
+    const command = findExecutable('kotlin-lsp', path)
+    return command
+      ? { command, args: ['--stdio'] }
+      : { missing: `kotlin-lsp is not on PATH. Install it with: ${KOTLIN_LSP_INSTALL}` }
+  },
+  initializationOptions: () => ({}),
+  settings: () => ({}),
+  env(): Record<string, string> {
+    const home = javaHome()
+    return home ? { JAVA_HOME: home } : {}
+  }
+}
+
+const SOURCEKIT_INSTALL = 'Xcode, then: sudo xcode-select -s /Applications/Xcode.app'
+
+// SwiftPM compiles and runs Package.swift, and a buildServer.json names a program to start.
+const sourcekitLsp: ServerDef = {
+  id: 'sourcekit-lsp',
+  name: 'sourcekit-lsp',
+  role: 'main',
+  needsTrust: true,
+  install: SOURCEKIT_INSTALL,
+  extensions: { '.swift': 'swift' },
+  root: swiftRoot,
+  applies: () => true,
+  command({ path }) {
+    const xcrun = findExecutable('xcrun', path)
+    if (xcrun && xcrunFind('sourcekit-lsp', path)) {
+      return { command: xcrun, args: ['sourcekit-lsp'] }
+    }
+    const command = findExecutable('sourcekit-lsp', path)
+    return command ? { command, args: [] } : { missing: `sourcekit-lsp is not installed. Install ${SOURCEKIT_INSTALL}` }
+  },
+  initializationOptions: () => ({}),
+  settings: () => ({}),
+  notice: xcodeNotice
+}
+
+// sourcekit-lsp sees an Xcode project's targets only through a build server; a package needs none.
+export function xcodeNotice(root: string): string | null {
+  if (['Package.swift', 'buildServer.json', '.bsp'].some((name) => existsSync(join(root, name)))) {
+    return null
+  }
+  const project = xcodeProjects(root)[0]
+  if (!project) {
+    return null
+  }
+  const flag = project.endsWith('.xcworkspace') ? '-workspace' : '-project'
+  const name = /^[\w.-]+$/.test(project) ? project : `'${project.replace(/'/g, "'\\''")}'`
+  return (
+    `This Xcode project has no buildServer.json, so sourcekit-lsp can't see its targets. In ${root}, run ` +
+    `brew install xcode-build-server && xcode-build-server config ${flag} ${name} -scheme <scheme>, ` +
+    'build the scheme once in Xcode, then reopen this tab.'
+  )
+}
+
+export const SERVERS: ServerDef[] = [typescript, eslint, oxlint, pyright, ruff, rustAnalyzer, taplo, kotlinLsp, sourcekitLsp]
 
 // customEditors ids in orca-plugin.json: which files a tab of each may hold, and the language it
 // highlights before its file is known.
@@ -333,7 +409,9 @@ const EDITORS: Record<string, { server: ServerDef; languageId: string }> = {
   typescript: { server: typescript, languageId: 'typescriptreact' },
   python: { server: pyright, languageId: 'python' },
   rust: { server: rustAnalyzer, languageId: 'rust' },
-  toml: { server: taplo, languageId: 'toml' }
+  toml: { server: taplo, languageId: 'toml' },
+  kotlin: { server: kotlinLsp, languageId: 'kotlin' },
+  swift: { server: sourcekitLsp, languageId: 'swift' }
 }
 
 export function extensionsForEditor(editor: string): Set<string> {

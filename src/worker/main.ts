@@ -9,6 +9,7 @@ import { assertFits, capCompletions, typedPrefix } from './answers.ts'
 import { toolPath, withExtraPath } from './env.ts'
 import { detectIndent, formatText } from './format.ts'
 import { NavigationIntents } from './intents.ts'
+import { parseJarUri, readZipEntry } from './jar.ts'
 import { locate, sameContent } from './locate.ts'
 import { extensionsForEditor, languageForEditor, mainServerFor } from './lsp/servers.ts'
 import { Registry } from './registry.ts'
@@ -86,6 +87,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const root = match.def.root(workspace.path, file)
     const key = trustKey(root)
     const answer = await trust.get(key)
+    const notice = match.def.notice?.(root)
     const opened = await current.open(panel.id, {
       def: match.def,
       languageId: match.languageId,
@@ -105,7 +107,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       trust: answer ?? 'ask',
       trustKey: key,
       synced: contentHash(Buffer.from(opened.text)) === hash,
-      ...(reveal ? { reveal } : {})
+      ...(reveal ? { reveal } : {}),
+      ...(notice ? { notice } : {})
     }
   }
 
@@ -184,6 +187,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('navigate', async ({ uri, range }): Promise<NavigateResult> => {
+    const jar = parseJarUri(uri)
+    if (jar) {
+      const entry = await readZipEntry(jar.jar, jar.entry).catch(() => null)
+      if (!entry) {
+        throw Object.assign(new Error(`${jar.entry} is not in ${jar.jar}`), { code: 'invalid_params' })
+      }
+      return peekText(`${jar.jar}!/${jar.entry}`, entry.toString('utf8'), range)
+    }
     const file = filePathOf(uri)
     if (!file || !(await isFile(file))) {
       throw Object.assign(new Error('only an existing file: URI can be opened'), { code: 'invalid_params' })
@@ -365,9 +376,13 @@ async function isFile(file: string): Promise<boolean> {
   }
 }
 
-// A slice around the target, numbered from `firstLine`, small enough for one answer.
 async function peek(file: string, range: Range): Promise<NavigateResult> {
-  const lines = (await readFile(file, 'utf8')).split('\n')
+  return peekText(file, await readFile(file, 'utf8'), range)
+}
+
+// A slice around the target, numbered from `firstLine`, small enough for one answer.
+function peekText(path: string, text: string, range: Range): NavigateResult {
+  const lines = text.split('\n')
   const firstLine = Math.max(0, range.start.line - PEEK_LINES_BEFORE)
   const lastLine = Math.min(lines.length, range.start.line + PEEK_LINES_AFTER)
   const kept: string[] = []
@@ -381,7 +396,7 @@ async function peek(file: string, range: Range): Promise<NavigateResult> {
   }
   return {
     opened: 'peek',
-    path: file,
+    path,
     text: kept.join('\n'),
     firstLine,
     range,
