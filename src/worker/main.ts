@@ -452,12 +452,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   log(`mood-editor worker started; PATH has ${path.split(':').length} folders`)
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   if (sweeper) {
     clearInterval(sweeper)
   }
   stopChanges?.()
-  registry?.stopAll()
+  await registry?.stopAll()
 }
 
 function singleFile(panel: PanelCaller, reason: SingleFileReason, candidates: string[] = []): OpenResult {

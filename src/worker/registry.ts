@@ -36,7 +36,9 @@ type Server = {
   state: ServerState
   detail?: string
   capabilities: Capabilities | null
-  kill: () => void
+  // Signals the server's whole process group; a no-op for a server with no process.
+  kill: (signal?: NodeJS.Signals) => void
+  exited: Promise<void>
   docs: Set<string>
   lastUsed: number
   idleSince: number | null
@@ -96,6 +98,7 @@ export type RegistryOptions = {
   fileTimeoutMs: number
   serverIdleMs: number
   backoffMs?: number[]
+  initializeTimeoutMs?: number
 }
 
 type Capabilities = {
@@ -115,6 +118,16 @@ const BACKOFF_MS = [1000, 5000, 30_000]
 const HEALTHY_MS = 60_000
 
 const REQUEST_TIMEOUT_MS = 20_000
+
+// A server that has not answered initialize by then is wedged; it is killed and restarted.
+const INITIALIZE_TIMEOUT_MS = 60_000
+
+// How long shutdown and exit get before SIGTERM, and SIGTERM before SIGKILL.
+const HALT_GRACE_MS = 2000
+
+// Orca waits 2 s for deactivate; stopAll takes at most the sum of these.
+const STOP_GRACE_MS = 400
+const STOP_TERM_MS = 700
 
 const DIAGNOSTICS_DELAY_MS = 100
 
@@ -148,6 +161,8 @@ export class Registry {
   private readonly pulls = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly watches = new Map<string, DirWatch>()
   private readonly saves = new Map<string, ReturnType<typeof setTimeout>>()
+  // Every spawned process until it exits, including halted ones still shutting down.
+  private readonly processes = new Map<number, { exited: Promise<void>; kill: (signal: NodeJS.Signals) => void }>()
   private nextFile = 1
 
   constructor(private readonly options: RegistryOptions) {}
@@ -273,9 +288,28 @@ export class Registry {
     }
   }
 
-  stopAll(): void {
+  // Asks every server to shut down, then signals every process group, and settles within
+  // STOP_GRACE_MS + STOP_TERM_MS: the servers run detached, so they would outlive the worker.
+  async stopAll(): Promise<void> {
+    for (const timer of this.pulls.values()) {
+      clearTimeout(timer)
+    }
+    this.pulls.clear()
     for (const server of [...this.servers.values()]) {
       this.stop(server)
+    }
+    const all = [...this.processes.values()]
+    if (all.length === 0) {
+      return
+    }
+    const exited = Promise.all(all.map((entry) => entry.exited))
+    await settle(exited, STOP_GRACE_MS)
+    for (const entry of all) {
+      entry.kill('SIGTERM')
+    }
+    await settle(exited, STOP_TERM_MS)
+    for (const entry of all) {
+      entry.kill('SIGKILL')
     }
   }
 
@@ -345,7 +379,7 @@ export class Registry {
   }
 
   private async ask(doc: Doc, server: Server, method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-    await server.ready
+    await abortable(server.ready, signal, method)
     if (server.state !== 'ready' || !server.connection?.running || !doc.opened.has(server)) {
       throw Object.assign(new Error(`${server.def.name} is ${server.state}`), { code: 'unavailable' })
     }
@@ -817,6 +851,7 @@ export class Registry {
       state: 'starting',
       capabilities: null,
       kill: () => {},
+      exited: Promise.resolve(),
       docs: new Set(),
       lastUsed: Date.now(),
       idleSince: null,
@@ -847,23 +882,37 @@ export class Registry {
       stdio: ['pipe', 'pipe', 'pipe']
     })
     child.stderr.on('data', (chunk: Buffer) => this.options.log(`[${def.id}] ${chunk.toString().trimEnd()}`))
+    const pid = child.pid
+    server.kill = (signal = 'SIGTERM') => {
+      if (pid === undefined) {
+        return
+      }
+      try {
+        process.kill(-pid, signal)
+      } catch {
+        child.kill(signal)
+      }
+    }
+    server.exited = new Promise((resolve) => {
+      child.once('exit', () => resolve())
+      child.once('error', () => child.pid === undefined && resolve())
+    })
+    if (pid !== undefined) {
+      this.processes.set(pid, { exited: server.exited, kill: server.kill })
+      void server.exited.then(() => this.processes.delete(pid))
+    }
     child.on('error', (error) => {
       this.options.log(`${command.command} failed to start: ${error.message}`)
     })
     child.on('exit', (code, signal) => {
+      // What the server started (tsserver) shares its group and would outlive it.
+      server.kill('SIGTERM')
       if (server.state === 'stopped') {
         return
       }
       this.options.log(`${def.id} at ${context.root} exited (${signal ?? code})`)
       this.crashed(server)
     })
-    server.kill = () => {
-      try {
-        process.kill(-(child.pid as number), 'SIGTERM')
-      } catch {
-        child.kill('SIGTERM')
-      }
-    }
     const connection = new LspConnection(child, (message) => this.options.log(`[${def.id}] ${message}`))
     server.connection = connection
     connection.onNotification('textDocument/publishDiagnostics', (params) =>
@@ -900,7 +949,7 @@ export class Registry {
         workspaceFolders: [{ uri: pathToFileURL(context.root).href, name: context.root }],
         capabilities: CLIENT_CAPABILITIES,
         initializationOptions: def.initializationOptions(server.context)
-      })
+      }, { timeoutMs: this.options.initializeTimeoutMs ?? INITIALIZE_TIMEOUT_MS })
       .then((result) => {
         server.capabilities = result?.capabilities ?? {}
         connection.notify('initialized', {})
@@ -926,6 +975,8 @@ export class Registry {
     if (server.state === 'stopped' || server.restartTimer || this.servers.get(server.key) !== server) {
       return
     }
+    // A wedged server is still running, and a dead one can leave its children behind.
+    this.terminate(server)
     server.connection = null
     const crashes = Date.now() - server.startedAt > HEALTHY_MS ? 1 : server.crashes + 1
     const backoff = this.options.backoffMs ?? BACKOFF_MS
@@ -1028,15 +1079,24 @@ export class Registry {
     const connection = server.connection
     server.connection = null
     if (!connection?.running) {
-      server.kill()
+      this.terminate(server)
       return
     }
-    const kill = setTimeout(server.kill, 2000)
+    // Cleared only when the process exits: a server can answer shutdown and then ignore exit.
+    const fallback = setTimeout(() => this.terminate(server), HALT_GRACE_MS)
+    fallback.unref?.()
+    void server.exited.then(() => clearTimeout(fallback))
     connection
-      .request('shutdown', null, { timeoutMs: 2000 })
+      .request('shutdown', null, { timeoutMs: HALT_GRACE_MS })
       .then(() => connection.notify('exit', null))
-      .catch(() => server.kill())
-      .finally(() => clearTimeout(kill))
+      .catch(() => this.terminate(server))
+  }
+
+  private terminate(server: Server): void {
+    server.kill('SIGTERM')
+    const force = setTimeout(() => server.kill('SIGKILL'), HALT_GRACE_MS)
+    force.unref?.()
+    void server.exited.then(() => clearTimeout(force))
   }
 
   private stop(server: Server): void {
@@ -1138,6 +1198,27 @@ export class Registry {
 
 function resolves(capabilities: Capabilities | null): boolean {
   return capabilities?.completionProvider?.resolveProvider === true
+}
+
+function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined, what: string): Promise<T> {
+  if (!signal) {
+    return promise
+  }
+  if (signal.aborted) {
+    return Promise.reject(new Error(`${what}: cancelled`))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new Error(`${what}: cancelled`))
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort))
+  })
+}
+
+// Resolves when the promise settles or after `ms`, whichever comes first.
+async function settle(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([promise, new Promise((resolve) => (timer = setTimeout(resolve, ms)))])
+  clearTimeout(timer)
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
