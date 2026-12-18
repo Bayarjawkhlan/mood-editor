@@ -21,8 +21,9 @@ export type ServerContext = { workspaceRoot: string; root: string; file: string;
 export type ServerDef = {
   id: string
   name: string
-  // `main` answers hover, definition, completion and formatting; a `linter` only adds diagnostics.
-  role: 'main' | 'linter'
+  // `main` answers hover, definition, completion and formatting; a `linter` only adds diagnostics;
+  // an `assist` adds diagnostics and its completions and hovers join the main server's.
+  role: 'main' | 'linter' | 'assist'
   // The server runs the repo's own code (linter config and plugins, Gradle scripts, SwiftPM
   // manifests), so it never starts in an untrusted repo.
   needsTrust: boolean
@@ -401,7 +402,174 @@ export function xcodeNotice(root: string): string | null {
   )
 }
 
-export const SERVERS: ServerDef[] = [typescript, eslint, oxlint, pyright, ruff, rustAnalyzer, taplo, kotlinLsp, sourcekitLsp]
+const LANGSERVERS_INSTALL = 'npm i -g vscode-langservers-extracted'
+
+// The vscode-langservers read their settings per language through workspace/configuration.
+function langserver(
+  id: string,
+  name: string,
+  binary: string,
+  extensions: Record<string, string>,
+  settings: Record<string, unknown>,
+  initializationOptions: Record<string, unknown> = {}
+): ServerDef {
+  return {
+    id,
+    name,
+    role: 'main',
+    needsTrust: false,
+    install: LANGSERVERS_INSTALL,
+    extensions,
+    root: (workspaceRoot) => workspaceRoot,
+    applies: () => true,
+    command({ path }) {
+      const command = findExecutable(binary, path)
+      return command
+        ? { command, args: ['--stdio'] }
+        : { missing: `${binary} is not on PATH. Install it with: ${LANGSERVERS_INSTALL}` }
+    },
+    initializationOptions: () => ({ provideFormatter: true, ...initializationOptions }),
+    settings: () => settings
+  }
+}
+
+const json = langserver(
+  'json',
+  'JSON',
+  'vscode-json-language-server',
+  { '.json': 'json', '.jsonc': 'jsonc' },
+  { json: { validate: { enable: true }, format: { enable: true }, schemas: [] }, http: { proxyStrictSSL: true } }
+)
+
+const CSS_SETTINGS = { validate: true, lint: {}, format: { enable: true } }
+
+const css = langserver(
+  'css',
+  'CSS',
+  'vscode-css-language-server',
+  { '.css': 'css', '.scss': 'scss', '.less': 'less' },
+  { css: CSS_SETTINGS, scss: CSS_SETTINGS, less: CSS_SETTINGS }
+)
+
+// The HTML server checks only the CSS and JavaScript embedded in a page, not the markup itself.
+const html = langserver(
+  'html',
+  'HTML',
+  'vscode-html-language-server',
+  { '.html': 'html', '.htm': 'html' },
+  {
+    html: { validate: { scripts: true, styles: true }, format: { enable: true }, suggest: { html5: true } },
+    css: CSS_SETTINGS,
+    javascript: { validate: { enable: true } }
+  },
+  { embeddedLanguages: { css: true, javascript: true } }
+)
+
+const YAML_INSTALL = 'npm i -g yaml-language-server'
+
+const yaml: ServerDef = {
+  id: 'yaml',
+  name: 'YAML',
+  role: 'main',
+  needsTrust: false,
+  install: YAML_INSTALL,
+  extensions: { '.yaml': 'yaml', '.yml': 'yaml' },
+  root: (workspaceRoot) => workspaceRoot,
+  applies: () => true,
+  command({ path }) {
+    const command = findExecutable('yaml-language-server', path)
+    return command
+      ? { command, args: ['--stdio'] }
+      : { missing: `yaml-language-server is not on PATH. Install it with: ${YAML_INSTALL}` }
+  },
+  initializationOptions: () => ({}),
+  settings: () => ({
+    yaml: {
+      validate: true,
+      hover: true,
+      completion: true,
+      format: { enable: true },
+      // The schema store maps file names (GitHub workflows, compose files) to schemas it downloads.
+      schemaStore: { enable: true },
+      schemas: {}
+    },
+    redhat: { telemetry: { enabled: false } }
+  })
+}
+
+const TAILWIND_CONFIGS = ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts'].map((extension) => `tailwind.config.${extension}`)
+
+const TAILWIND_INSTALL = 'npm i -g @tailwindcss/language-server'
+
+// It loads the project's tailwind.config.js and its tailwindcss package, both the repo's code.
+const tailwind: ServerDef = {
+  id: 'tailwind',
+  name: 'Tailwind CSS',
+  role: 'assist',
+  needsTrust: true,
+  install: TAILWIND_INSTALL,
+  extensions: { ...SCRIPT_LANGUAGES, '.css': 'css', '.scss': 'scss', '.less': 'less', '.html': 'html', '.htm': 'html' },
+  root: typescriptRoot,
+  applies: ({ workspaceRoot, file }) =>
+    foldersBetween(workspaceRoot, file).some(
+      (dir) => TAILWIND_CONFIGS.some((name) => existsSync(join(dir, name))) || packageDependsOn(join(dir, 'package.json'), 'tailwindcss')
+    ),
+  command({ path }) {
+    const command = findExecutable('tailwindcss-language-server', path)
+    return command
+      ? { command, args: ['--stdio'] }
+      : { missing: `tailwindcss-language-server is not on PATH. Install it with: ${TAILWIND_INSTALL}` }
+  },
+  initializationOptions: () => ({}),
+  // The server reads every one of these and fails on a missing section.
+  settings: () => ({
+    tailwindCSS: {
+      emmetCompletions: false,
+      includeLanguages: {},
+      classAttributes: ['class', 'className', 'ngClass', 'class:list'],
+      classFunctions: [],
+      suggestions: true,
+      hovers: true,
+      codeActions: false,
+      validate: true,
+      showPixelEquivalents: true,
+      rootFontSize: 16,
+      colorDecorators: false,
+      lint: {
+        cssConflict: 'warning',
+        invalidApply: 'error',
+        invalidScreen: 'error',
+        invalidVariant: 'error',
+        invalidConfigPath: 'error',
+        invalidTailwindDirective: 'error',
+        invalidSourceDirective: 'error',
+        recommendedVariantOrder: 'warning',
+        usedBlocklistedClass: 'warning',
+        suggestCanonicalClasses: 'warning'
+      },
+      experimental: { classRegex: [], configFile: null },
+      files: { exclude: ['**/.git/**', '**/node_modules/**', '**/.hg/**', '**/.svn/**'] }
+    },
+    editor: { tabSize: 2 }
+  })
+}
+
+export const SERVERS: ServerDef[] = [
+  typescript,
+  eslint,
+  oxlint,
+  pyright,
+  ruff,
+  rustAnalyzer,
+  taplo,
+  kotlinLsp,
+  sourcekitLsp,
+  json,
+  css,
+  html,
+  yaml,
+  tailwind
+]
 
 // customEditors ids in orca-plugin.json: which files a tab of each may hold, and the language it
 // highlights before its file is known.
@@ -411,7 +579,11 @@ const EDITORS: Record<string, { server: ServerDef; languageId: string }> = {
   rust: { server: rustAnalyzer, languageId: 'rust' },
   toml: { server: taplo, languageId: 'toml' },
   kotlin: { server: kotlinLsp, languageId: 'kotlin' },
-  swift: { server: sourcekitLsp, languageId: 'swift' }
+  swift: { server: sourcekitLsp, languageId: 'swift' },
+  json: { server: json, languageId: 'json' },
+  css: { server: css, languageId: 'css' },
+  html: { server: html, languageId: 'html' },
+  yaml: { server: yaml, languageId: 'yaml' }
 }
 
 export function extensionsForEditor(editor: string): Set<string> {
@@ -434,10 +606,10 @@ export function mainServerFor(file: string): { def: ServerDef; languageId: strin
   return null
 }
 
-export function lintersFor(context: ServerContext): ServerDef[] {
+export function extrasFor(context: ServerContext): ServerDef[] {
   const extension = extname(context.file)
   return SERVERS.filter(
-    (def) => def.role === 'linter' && def.extensions[extension] && (context.trusted || !def.needsTrust) && def.applies(context)
+    (def) => def.role !== 'main' && def.extensions[extension] && (context.trusted || !def.needsTrust) && def.applies(context)
   )
 }
 
@@ -445,6 +617,15 @@ function isExecutable(file: string): boolean {
   try {
     accessSync(file, constants.X_OK)
     return true
+  } catch {
+    return false
+  }
+}
+
+function packageDependsOn(packageJson: string, name: string): boolean {
+  try {
+    const json = JSON.parse(readFileSync(packageJson, 'utf8')) as Record<string, Record<string, unknown> | undefined>
+    return ['dependencies', 'devDependencies', 'peerDependencies'].some((key) => json[key]?.[name] !== undefined)
   } catch {
     return false
   }

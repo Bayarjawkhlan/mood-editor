@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "mood-editor",
   "name": "Mood Editor",
-  "version": "0.4.0",
-  "description": "A code editor with language servers: errors on each line, hover, go to definition, completion and format on save.",
+  "version": "0.5.0",
+  "description": "A code editor with language servers: errors on each line, a Problems panel, hover, go to definition, find references, completion and format on save.",
   "engines": {
     "orca": ">=1.4.257"
   },
@@ -15,51 +15,148 @@
       {
         "id": "typescript",
         "title": "Mood Editor",
-        "extensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
-        "entry": "editor/index.html",
+        "extensions": [
+          ".ts",
+          ".tsx",
+          ".mts",
+          ".cts",
+          ".js",
+          ".jsx",
+          ".mjs",
+          ".cjs"
+        ],
+        "entry": "editor/typescript.html",
         "frame": "isolated"
       },
       {
         "id": "python",
         "title": "Mood Editor",
-        "extensions": [".py", ".pyi"],
-        "entry": "editor/index.html",
+        "extensions": [
+          ".py",
+          ".pyi"
+        ],
+        "entry": "editor/python.html",
         "frame": "isolated"
       },
       {
         "id": "rust",
         "title": "Mood Editor",
-        "extensions": [".rs"],
-        "entry": "editor/index.html",
+        "extensions": [
+          ".rs"
+        ],
+        "entry": "editor/rust.html",
         "frame": "isolated"
       },
       {
         "id": "toml",
         "title": "Mood Editor",
-        "extensions": [".toml"],
-        "entry": "editor/index.html",
+        "extensions": [
+          ".toml"
+        ],
+        "entry": "editor/toml.html",
         "frame": "isolated"
       },
       {
         "id": "kotlin",
         "title": "Mood Editor",
-        "extensions": [".kt", ".kts"],
-        "entry": "editor/index.html",
+        "extensions": [
+          ".kt",
+          ".kts"
+        ],
+        "entry": "editor/kotlin.html",
         "frame": "isolated"
       },
       {
         "id": "swift",
         "title": "Mood Editor",
-        "extensions": [".swift"],
-        "entry": "editor/index.html",
+        "extensions": [
+          ".swift"
+        ],
+        "entry": "editor/swift.html",
+        "frame": "isolated"
+      },
+      {
+        "id": "json",
+        "title": "Mood Editor",
+        "extensions": [
+          ".json",
+          ".jsonc"
+        ],
+        "entry": "editor/json.html",
+        "frame": "isolated"
+      },
+      {
+        "id": "css",
+        "title": "Mood Editor",
+        "extensions": [
+          ".css",
+          ".scss",
+          ".less"
+        ],
+        "entry": "editor/css.html",
+        "frame": "isolated"
+      },
+      {
+        "id": "html",
+        "title": "Mood Editor",
+        "extensions": [
+          ".html",
+          ".htm"
+        ],
+        "entry": "editor/html.html",
+        "frame": "isolated"
+      },
+      {
+        "id": "yaml",
+        "title": "Mood Editor",
+        "extensions": [
+          ".yaml",
+          ".yml"
+        ],
+        "entry": "editor/yaml.html",
         "frame": "isolated"
       }
     ],
-    "hooks": [{ "event": "editor.save.before" }],
-    "events": [{ "on": "workspace.removed" }],
+    "panels": [
+      {
+        "id": "problems",
+        "title": "Problems",
+        "icon": "warning",
+        "entry": "src/panel/problems.tsx",
+        "ui": "components"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "editor.save.before"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
     "commands": [
-      { "id": "restartServers", "title": "Mood Editor: Restart language servers" },
-      { "id": "resetTrust", "title": "Mood Editor: Ask again which repos may run their own tools" }
+      {
+        "id": "restartServers",
+        "title": "Mood Editor: Restart language servers"
+      },
+      {
+        "id": "resetTrust",
+        "title": "Mood Editor: Ask again which repos may run their own tools"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "servers",
+        "text": "Mood",
+        "icon": "code",
+        "tooltip": "Mood Editor language servers. Click to restart them.",
+        "command": "restartServers"
+      }
     ],
     "settings": [
       {
@@ -74,7 +171,7 @@
       {
         "key": "formatOnSave",
         "title": "Format on save",
-        "description": "Python with Ruff, Rust with rustfmt, TOML with Taplo, Kotlin with ktfmt, Swift with swift-format. TypeScript with the project's oxfmt, Biome or Prettier in a trusted repo, else the language server.",
+        "description": "Python with Ruff, Rust with rustfmt, TOML with Taplo, Kotlin with ktfmt, Swift with swift-format. TypeScript, JSON, CSS, HTML and YAML with the project's Prettier (or oxfmt or Biome where they apply) in a trusted repo, else the language server.",
         "type": "boolean",
         "default": true
       },
@@ -89,9 +186,17 @@
     ]
   },
   "capabilities": [
-    { "kind": "workspace:read" },
-    { "kind": "workspace:write" },
-    { "kind": "storage:own" },
-    { "kind": "settings:own" }
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
   ]
 }

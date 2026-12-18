@@ -62,6 +62,37 @@ export type LspMethod =
   | 'textDocument/completion'
   | 'textDocument/signatureHelp'
   | 'completionItem/resolve'
+  | 'textDocument/references'
+
+// textDocument/references as the worker answers it: each place with its line read from disk.
+// `preview` is part of that line, starting at character `previewStart`.
+export type ReferenceItem = { uri: string; path: string; range: Range; preview: string; previewStart: number }
+export type ReferencesResult = { items: ReferenceItem[]; total: number; truncated: boolean }
+
+export type ProblemCounts = { error: number; warning: number; info: number }
+
+export type ProblemFile = {
+  path: string
+  // Relative to its workspace, or the whole path outside every workspace.
+  label: string
+  // False for files a server reported without a Mood tab, such as rust-analyzer's cargo check.
+  open: boolean
+  counts: ProblemCounts
+  items: DiagnosticItem[]
+}
+
+export type ServerSummary = { id: string; name: string; root: string; state: ServerState; detail?: string; progress?: string }
+
+export type ProblemsScope = 'workspace' | 'all'
+
+export type ProblemsResult = {
+  scope: ProblemsScope
+  workspace: { name: string; path: string } | null
+  files: ProblemFile[]
+  counts: ProblemCounts
+  truncated: boolean
+  servers: ServerSummary[]
+}
 
 // Frame requests carry at most 64 KiB of JSON, so whole texts travel as a hash and length,
 // and a resync uploads the text in chunks.
@@ -92,6 +123,9 @@ declare module 'orca' {
       input: { fileId: string; options: FormatOptions }
       output: { edits: TextEdit[]; by: string } | { edits: []; skipped: string }
     }
+    problems: { input: { scope: ProblemsScope }; output: ProblemsResult }
+    'problems.open': { input: { path: string; range: Range }; output: { opened: 'tab' } }
+    restart: { input: Record<string, never>; output: { ok: true } }
   }
   interface PluginPanelEvents {
     diagnostics: { fileId: string; items: DiagnosticItem[] }
@@ -106,5 +140,7 @@ declare module 'orca' {
     }
     reveal: { fileId: string; range: Range }
     trusted: { trustKey: string; trust: TrustState }
+    // Diagnostics or server states changed; the Problems panel asks again.
+    'problems.changed': { revision: number }
   }
 }

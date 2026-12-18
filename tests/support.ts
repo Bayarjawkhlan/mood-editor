@@ -69,6 +69,20 @@ export async function until<T>(read: () => T | undefined | null | false, ms = 12
   }
 }
 
+export async function eventually<T>(read: () => Promise<T | undefined | null | false>, ms = 120_000): Promise<T> {
+  const end = Date.now() + ms
+  for (;;) {
+    const value = await read().catch(() => null)
+    if (value) {
+      return value
+    }
+    if (Date.now() > end) {
+      throw new Error('timed out')
+    }
+    await sleep(500)
+  }
+}
+
 export function itemsOf(worker: Worker, fileId: string): Item[] {
   const post = [...worker.posts]
     .reverse()

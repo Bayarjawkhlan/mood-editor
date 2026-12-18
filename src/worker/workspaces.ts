@@ -3,7 +3,7 @@ import { readdir } from 'node:fs/promises'
 import { extname, join, relative, sep } from 'node:path'
 import { SKIPPED_DIRS } from './locate.ts'
 
-export type LocalWorkspace = { id: string; path: string }
+export type LocalWorkspace = { id: string; path: string; name: string }
 
 // Focused workspace first. readContext names it by the id Orca's UI uses, which can differ from
 // workspace.list's id, so fall back to matching the display name and branch.
@@ -18,10 +18,13 @@ export async function localWorkspaces(orca: OrcaWorkerApi): Promise<{ workspaces
       local.find((workspace) => workspace.name === context.displayName && workspace.branch === context.branch)
     : undefined
   const ordered = focused ? [focused, ...local.filter((workspace) => workspace !== focused)] : local
-  return { workspaces: ordered.map((workspace) => ({ id: workspace.id, path: workspace.path })), focused: !!focused }
+  return {
+    workspaces: ordered.map((workspace) => ({ id: workspace.id, path: workspace.path, name: workspace.name })),
+    focused: !!focused
+  }
 }
 
-export function workspaceOf(file: string, workspaces: LocalWorkspace[]): LocalWorkspace | undefined {
+export function workspaceOf<W extends { path: string }>(file: string, workspaces: W[]): W | undefined {
   return workspaces
     .filter((workspace) => isInside(file, workspace.path))
     .sort((a, b) => b.path.length - a.path.length)[0]
@@ -36,7 +39,7 @@ const INSTALLED_DIRS = new Set(['node_modules', 'site-packages', '.venv'])
 // Installed packages, virtualenvs, Python's stdlib, TypeScript's own declarations, crate sources,
 // Rust's standard library, Gradle and Maven caches, SwiftPM checkouts and Xcode's SDKs and
 // toolchains are not the person's code to edit.
-export function isReadOnlyPath(file: string, workspace: LocalWorkspace | undefined): boolean {
+export function isReadOnlyPath(file: string, workspace: { path: string } | undefined): boolean {
   if (!workspace) {
     return true
   }

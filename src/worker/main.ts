@@ -12,9 +12,12 @@ import { NavigationIntents } from './intents.ts'
 import { parseJarUri, readZipEntry } from './jar.ts'
 import { locate, sameContent } from './locate.ts'
 import { extensionsForEditor, languageForEditor, mainServerFor } from './lsp/servers.ts'
+import { buildProblems } from './problems.ts'
+import { withPreviews } from './references.ts'
 import { Registry } from './registry.ts'
+import { type StatusBarItem, statusBarItem } from './status-bar.ts'
 import { TrustStore, trustKey } from './trust.ts'
-import { type LocalWorkspace, isReadOnlyPath, localWorkspaces, searchFiles, workspaceOf } from './workspaces.ts'
+import { type LocalWorkspace, isInside, isReadOnlyPath, localWorkspaces, searchFiles, workspaceOf } from './workspaces.ts'
 
 const LOCATE_BUDGET_MS = 1500
 const LOCATE_MAX_ENTRIES = 200_000
@@ -35,13 +38,20 @@ const LSP_METHODS = new Set<LspMethod>([
   'textDocument/definition',
   'textDocument/completion',
   'textDocument/signatureHelp',
-  'completionItem/resolve'
+  'completionItem/resolve',
+  'textDocument/references'
 ])
+
+// Posts share a cap of 200 per 10 s with every tab's diagnostics, so the panel hears at most one a second.
+const PROBLEMS_POST_MS = 1000
+
+const STATUS_BAR_ID = 'servers'
 
 type Settings = { serverCap: number; formatOnSave: boolean; extraPath: string }
 
 let registry: Registry | null = null
 let sweeper: ReturnType<typeof setInterval> | null = null
+let stopChanges: (() => void) | null = null
 
 type Upload = { parts: string[]; received: number }
 
@@ -49,6 +59,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   const settings: Settings = { serverCap: 6, formatOnSave: true, extraPath: '' }
   let path = toolPath()
   const log = (message: string) => orca.log(message)
+  let changeTimer: ReturnType<typeof setTimeout> | null = null
+  let revision = 0
+  const changed = () => {
+    changeTimer ??= setTimeout(() => {
+      changeTimer = null
+      orca.panels.post('problems.changed', { revision: ++revision })
+      void updateStatusBar()
+    }, PROBLEMS_POST_MS)
+  }
   const current = new Registry({
     path,
     log,
@@ -57,11 +76,39 @@ export default function activate(orca: OrcaWorkerApi): void {
     serverIdleMs: 10 * 60_000,
     post: {
       diagnostics: (panel, fileId, items) => orca.panels.post('diagnostics', { fileId, items }, { panel }),
-      status: (panel, fileId, status) => orca.panels.post('status', { fileId, ...status }, { panel })
+      status: (panel, fileId, status) => orca.panels.post('status', { fileId, ...status }, { panel }),
+      changed
     }
   })
   registry = current
   sweeper = setInterval(() => current.sweep(), SWEEP_MS)
+  stopChanges = () => changeTimer && clearTimeout(changeTimer)
+
+  // The status bar follows the focused workspace, which workspace.changed reports.
+  let focusedPath: string | null = null
+  let focusedName: string | null = null
+  let shown: StatusBarItem | null = null
+  const refreshFocus = async () => {
+    const { workspaces, focused } = await localWorkspaces(orca)
+    focusedPath = focused ? workspaces[0].path : null
+    focusedName = focused ? workspaces[0].name : null
+  }
+  const updateStatusBar = async () => {
+    if (!orca.host.has('statusBar.update')) {
+      return
+    }
+    const servers = current
+      .serverSummaries()
+      .filter((server) => focusedPath !== null && (isInside(server.workspaceRoot, focusedPath) || isInside(server.root, focusedPath)))
+    const next = statusBarItem(servers, focusedName)
+    if (shown && JSON.stringify(shown) === JSON.stringify(next)) {
+      return
+    }
+    shown = next
+    await orca.host
+      .call('statusBar.update', next.visible ? { id: STATUS_BAR_ID, icon: 'code', ...next } : { id: STATUS_BAR_ID, visible: false })
+      .catch((error: Error) => log(`status bar: ${error.message}`))
+  }
   const uploads = new Map<string, Upload>()
   const intents = new NavigationIntents()
   const trust = new TrustStore({
@@ -177,6 +224,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw Object.assign(new Error(`${method} is not forwarded`), { code: 'invalid_params' })
     }
     const result = await current.request(fileId, method, params, signal)
+    if (method === 'textDocument/references') {
+      return (await withPreviews(result, (file) => current.textOf(file))) as never
+    }
     if (method === 'textDocument/completion') {
       const text = current.fileInfo(fileId)?.text ?? ''
       const position = params.position as { line: number; character: number } | undefined
@@ -204,12 +254,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!workspace) {
       return peek(file, range)
     }
+    await openInTab(file, range, workspace)
+    return { opened: 'tab' }
+  })
+
+  // A tab that already shows the file moves to the range; a new one claims the intent when it opens.
+  const openInTab = async (file: string, range: Range, workspace: LocalWorkspace) => {
     intents.add(file, range)
     for (const open of current.filesOf(file)) {
       orca.panels.post('reveal', { fileId: open.fileId, range }, { panel: open.panel })
     }
     await orca.host.call('editor.open', { workspaceId: workspace.id, path: relative(workspace.path, file) })
-    return { opened: 'tab' }
+  }
+
+  orca.panels.handle('problems', async ({ scope }) => {
+    const { workspaces, focused } = await localWorkspaces(orca)
+    return buildProblems(current.problems(), current.serverSummaries(), {
+      scope,
+      workspaces,
+      focused: focused ? workspaces[0] : null
+    })
+  })
+
+  orca.panels.handle('problems.open', async ({ path: file, range }) => {
+    const { workspaces } = await localWorkspaces(orca)
+    const workspace = workspaceOf(file, workspaces)
+    if (!workspace || !(await isFile(file))) {
+      throw Object.assign(new Error(`${file} is not a file in an open workspace`), { code: 'invalid_params' })
+    }
+    await openInTab(file, range, workspace)
+    return { opened: 'tab' as const }
+  })
+
+  orca.panels.handle('restart', () => {
+    current.restartAll()
+    return { ok: true as const }
   })
 
   orca.panels.handle('search', async ({ query }, { panel }) => {
@@ -315,6 +394,11 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.events.on('workspace.removed', ({ path: removed }) => current.stopUnder(removed))
 
+  orca.events.on('workspace.changed', async () => {
+    await refreshFocus().catch((error: Error) => log(`focus: ${error.message}`))
+    await updateStatusBar()
+  })
+
   orca.commands.register('restartServers', () => {
     current.restartAll()
     return 'Restarted the language servers.'
@@ -349,6 +433,7 @@ export function deactivate(): void {
   if (sweeper) {
     clearInterval(sweeper)
   }
+  stopChanges?.()
   registry?.stopAll()
 }
 

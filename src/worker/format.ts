@@ -21,13 +21,20 @@ const PYTHON_EXTENSIONS = ['.py', '.pyi']
 
 const SCRIPT_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']
 
+const JSON_EXTENSIONS = ['.json', '.jsonc']
+
+const PRETTIER_EXTENSIONS = [...SCRIPT_EXTENSIONS, ...JSON_EXTENSIONS, '.css', '.scss', '.less', '.html', '.htm', '.yaml', '.yml']
+
+// Package managers write these; a formatter would only fight them.
+const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|composer\.lock|Cargo\.lock|deno\.lock)$/
+
 const CONFIGS: { kind: ScriptFormatter; files: string[]; extensions: string[] }[] = [
   {
     kind: 'oxfmt',
     files: ['.oxfmtrc.json', '.oxfmtrc.jsonc', 'oxfmt.config.ts', 'oxfmt.config.mts', 'oxfmt.config.js', 'oxfmt.config.mjs'],
     extensions: SCRIPT_EXTENSIONS
   },
-  { kind: 'biome', files: ['biome.json', 'biome.jsonc'], extensions: SCRIPT_EXTENSIONS },
+  { kind: 'biome', files: ['biome.json', 'biome.jsonc'], extensions: [...SCRIPT_EXTENSIONS, ...JSON_EXTENSIONS, '.css'] },
   {
     kind: 'prettier',
     files: [
@@ -50,7 +57,7 @@ const CONFIGS: { kind: ScriptFormatter; files: string[]; extensions: string[] }[
       'prettier.config.mts',
       'prettier.config.cts'
     ],
-    extensions: SCRIPT_EXTENSIONS
+    extensions: PRETTIER_EXTENSIONS
   }
 ]
 
@@ -192,6 +199,9 @@ export type FormatResult = { edits: TextEdit[]; by: string } | { edits: []; skip
 // formatter is the repo's code, so it runs only in a trusted repo; ruff, rustfmt, taplo, ktfmt
 // and swift-format run none, so they always may.
 export async function formatText(request: FormatRequest): Promise<FormatResult> {
+  if (LOCKFILES.test(request.file)) {
+    return { edits: [], skipped: 'a lockfile is left as its package manager wrote it' }
+  }
   const formatter = chooseFormatter(request)
   if (formatter) {
     const formatted = await runFormatter(formatter, request.file, request.text, {

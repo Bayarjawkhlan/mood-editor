@@ -4,10 +4,11 @@ import { readFile } from 'node:fs/promises'
 import { basename, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { TextEdit } from '../diff.ts'
-import type { DiagnosticItem, ServerFeatures, ServerState, Severity, TextChange } from '../protocol.ts'
+import type { DiagnosticItem, ServerFeatures, ServerState, ServerSummary, Severity, TextChange } from '../protocol.ts'
+import { mergeCompletions, mergeHovers, tagCompletion, untagCompletion } from './answers.ts'
 import { type SaveLinter, runSaveLinter, saveLintersFor } from './lint.ts'
 import { LspConnection } from './lsp/connection.ts'
-import { type ServerContext, type ServerDef, lintersFor } from './lsp/servers.ts'
+import { type ServerContext, type ServerDef, extrasFor } from './lsp/servers.ts'
 import { applyChanges } from './text.ts'
 
 export type StatusPost = {
@@ -21,6 +22,8 @@ export type StatusPost = {
 export type Post = {
   diagnostics(panel: string, fileId: string, items: DiagnosticItem[]): void
   status(panel: string, fileId: string, status: StatusPost): void
+  // Some file's diagnostics or some server's state changed.
+  changed?(): void
 }
 
 type Server = {
@@ -42,6 +45,8 @@ type Server = {
   restartTimer: ReturnType<typeof setTimeout> | null
   progress: Map<string, Progress>
   progressTimer: ReturnType<typeof setTimeout> | null
+  // Diagnostics the server pushed for files no tab has open, such as rust-analyzer's cargo check.
+  outside: Map<string, DiagnosticItem[]>
 }
 
 type Progress = { title: string; percentage?: number; at: number }
@@ -98,6 +103,7 @@ type Capabilities = {
   signatureHelpProvider?: { triggerCharacters?: string[]; retriggerCharacters?: string[] }
   documentFormattingProvider?: unknown
   diagnosticProvider?: unknown
+  hoverProvider?: unknown
   textDocumentSync?: number | { change?: number }
 }
 
@@ -122,6 +128,12 @@ const CONTENT_MODIFIED = -32801
 
 // Posts are capped at 256 KiB; errors come first when a file has more than this.
 const MAX_DIAGNOSTICS = 500
+
+// Files a server may report without a tab; cargo check on a large workspace stays bounded.
+const MAX_OUTSIDE_FILES = 2000
+
+// An extra server's completions and hovers join the main server's only if they come this fast.
+const ASSIST_TIMEOUT_MS = 1500
 
 // Posts are capped at 200 per 10 s per plugin, and rust-analyzer reports progress per crate.
 const PROGRESS_POST_MS = 1000
@@ -182,7 +194,7 @@ export class Registry {
     doc.files.add(fileId)
     for (const server of doc.servers) {
       server.lastUsed = Date.now()
-      this.options.post.status(panel, fileId, this.statusOf(server))
+      this.options.post.status(panel, fileId, this.statusOf(server, doc))
     }
     for (const status of doc.lintStatus.values()) {
       this.options.post.status(panel, fileId, status)
@@ -277,13 +289,62 @@ export class Registry {
     }
   }
 
-  // Answers for a file's main server, with the document's URI filled in.
+  // Answers for a file's main server, with the document's URI filled in. Completions and hovers
+  // also ask the file's assist servers (Tailwind) and merge what they answer in time.
   async request(fileId: string, method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const doc = this.docOf(fileId)
     if (!doc) {
       throw Object.assign(new Error('this file is not open'), { code: 'invalid_params' })
     }
-    const server = doc.servers[0]
+    const main = doc.servers[0]
+    if (method === 'completionItem/resolve') {
+      const tagged = untagCompletion(params)
+      if (tagged) {
+        const server = doc.servers.find((candidate) => candidate.def.id === tagged.server)
+        if (!server?.capabilities?.completionProvider || !resolves(server.capabilities)) {
+          return params
+        }
+        return tagCompletion((await this.ask(doc, server, method, tagged.item, signal)) ?? tagged.item, tagged.server)
+      }
+      if (main.state === 'ready' && !resolves(main.capabilities)) {
+        return params
+      }
+    }
+    const first = this.ask(doc, main, method, params, signal)
+    const assists =
+      method === 'textDocument/completion' || method === 'textDocument/hover'
+        ? doc.servers.filter(
+            (server) =>
+              server.def.role === 'assist' &&
+              server.state === 'ready' &&
+              doc.opened.has(server) &&
+              !!(method === 'textDocument/hover' ? server.capabilities?.hoverProvider : server.capabilities?.completionProvider)
+          )
+        : []
+    if (assists.length === 0) {
+      return first
+    }
+    const extras = assists.map((server) =>
+      withTimeout(this.ask(doc, server, method, params, signal), ASSIST_TIMEOUT_MS).then(
+        (result) => (result ? { server: server.def.id, result } : null),
+        (error: Error) => {
+          this.options.log(`[${server.def.id}] ${method}: ${error.message}`)
+          return null
+        }
+      )
+    )
+    const [answer, ...rest] = await Promise.allSettled([first, ...extras])
+    const answered = rest.flatMap((entry) => (entry.status === 'fulfilled' && entry.value ? [entry.value] : []))
+    if (answer.status === 'rejected' && answered.length === 0) {
+      throw answer.reason
+    }
+    const base = answer.status === 'fulfilled' ? answer.value : null
+    return method === 'textDocument/completion'
+      ? mergeCompletions(base, answered)
+      : mergeHovers([base, ...answered.map((entry) => entry.result)])
+  }
+
+  private async ask(doc: Doc, server: Server, method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     await server.ready
     if (server.state !== 'ready' || !server.connection?.running || !doc.opened.has(server)) {
       throw Object.assign(new Error(`${server.def.name} is ${server.state}`), { code: 'unavailable' })
@@ -291,6 +352,42 @@ export class Registry {
     server.lastUsed = Date.now()
     const withDocument = method.startsWith('textDocument/') ? { ...params, textDocument: { uri: doc.uri } } : params
     return server.connection.request(method, withDocument, { signal, timeoutMs: REQUEST_TIMEOUT_MS })
+  }
+
+  // Every file with diagnostics: open documents first-hand, then what servers pushed for others.
+  problems(): { path: string; open: boolean; items: DiagnosticItem[] }[] {
+    const files = new Map<string, { path: string; open: boolean; items: DiagnosticItem[] }>()
+    for (const doc of this.docs.values()) {
+      files.set(doc.uri, { path: doc.path, open: true, items: this.mergedDiagnostics(doc) })
+    }
+    for (const server of this.servers.values()) {
+      for (const [uri, items] of server.outside) {
+        if (this.docs.has(uri)) {
+          continue
+        }
+        const entry = files.get(uri) ?? { path: pathOf(uri), open: false, items: [] }
+        entry.items = uniqueDiagnostics([...entry.items, ...items])
+        files.set(uri, entry)
+      }
+    }
+    return [...files.values()].filter((file) => file.path !== '' && file.items.length > 0)
+  }
+
+  serverSummaries(): (ServerSummary & { workspaceRoot: string })[] {
+    return [...this.servers.values()]
+      .filter((server) => server.state !== 'stopped')
+      .map((server) => {
+        const status = this.statusOf(server)
+        return {
+          id: server.def.id,
+          name: server.def.name,
+          root: server.context.root,
+          workspaceRoot: server.context.workspaceRoot,
+          state: server.state,
+          ...(status.detail ? { detail: status.detail } : {}),
+          ...(status.progress ? { progress: status.progress } : {})
+        }
+      })
   }
 
   fileInfo(
@@ -318,6 +415,10 @@ export class Registry {
       formatting: main.state === 'ready' && !!main.capabilities?.documentFormattingProvider,
       languageId: doc.languageId
     }
+  }
+
+  textOf(path: string): string | null {
+    return this.docs.get(pathToFileURL(path).href)?.text ?? null
   }
 
   isOpen(path: string): boolean {
@@ -409,7 +510,7 @@ export class Registry {
       path: this.options.path,
       trusted: doc.trusted
     }
-    for (const def of [doc.main, ...lintersFor(context)]) {
+    for (const def of [doc.main, ...extrasFor(context)]) {
       const server = this.serverFor(def, context, doc.trustKey)
       server.docs.add(doc.uri)
       server.idleSince = null
@@ -630,11 +731,16 @@ export class Registry {
     }
     for (const server of doc.servers) {
       server.docs.delete(doc.uri)
+      // cargo check's findings outlive the tab; servers that only check open files clear theirs on didClose.
+      const pushed = doc.diagnostics.get(server)?.push
+      if (pushed?.length && server.state === 'ready') {
+        this.setOutside(server, doc.uri, pushed)
+      }
       if (doc.opened.has(server)) {
         server.connection?.notify('textDocument/didClose', { textDocument: { uri: doc.uri } })
       }
       if (server.docs.size === 0) {
-        if (server.def.role === 'linter') {
+        if (server.def.role !== 'main') {
           this.stop(server)
         } else {
           server.idleSince = Date.now()
@@ -698,7 +804,8 @@ export class Registry {
       crashes,
       restartTimer: null,
       progress: new Map(),
-      progressTimer: null
+      progressTimer: null,
+      outside: new Map()
     }
     if (def.needsTrust && !context.trusted) {
       server.state = 'untrusted'
@@ -834,13 +941,16 @@ export class Registry {
     this.broadcast(to)
   }
 
-  private statusOf(server: Server): StatusPost {
+  private statusOf(server: Server, doc?: Doc): StatusPost {
     const progress = server.state === 'ready' ? describeProgress(server.progress) : null
+    const assists = (doc?.servers ?? []).filter((other) => other.def.role === 'assist' && other.state === 'ready')
     return {
       server: server.def.name,
       state: server.state,
       ...(server.detail ? { detail: server.detail } : {}),
-      ...(server.def.role === 'main' && server.state === 'ready' ? { features: featuresOf(server.capabilities) } : {}),
+      ...(server.def.role === 'main' && server.state === 'ready'
+        ? { features: featuresOf(server.capabilities, assists.map((other) => other.capabilities)) }
+        : {}),
       ...(progress ? { progress } : {})
     }
   }
@@ -875,6 +985,7 @@ export class Registry {
   // Ends the process but keeps its documents and tabs; the caller attaches them elsewhere.
   private halt(server: Server): void {
     server.state = 'stopped'
+    server.outside.clear()
     if (server.progressTimer) {
       clearTimeout(server.progressTimer)
       server.progressTimer = null
@@ -913,18 +1024,37 @@ export class Registry {
 
   private broadcast(server: Server): void {
     for (const uri of server.docs) {
-      for (const fileId of this.docs.get(uri)?.files ?? []) {
+      const doc = this.docs.get(uri)
+      if (!doc) {
+        continue
+      }
+      // The main server's features include its assists' completion triggers.
+      const main = server.def.role === 'assist' ? doc.servers[0] : null
+      for (const fileId of doc.files) {
         const file = this.files.get(fileId)
         if (file) {
-          this.options.post.status(file.panel, fileId, this.statusOf(server))
+          this.options.post.status(file.panel, fileId, this.statusOf(server, doc))
+          if (main && main !== server) {
+            this.options.post.status(file.panel, fileId, this.statusOf(main, doc))
+          }
         }
       }
+    }
+    this.options.post.changed?.()
+  }
+
+  private setOutside(server: Server, uri: string, items: DiagnosticItem[]): void {
+    if (items.length === 0) {
+      server.outside.delete(uri)
+    } else if (server.outside.has(uri) || server.outside.size < MAX_OUTSIDE_FILES) {
+      server.outside.set(uri, items.slice(0, MAX_DIAGNOSTICS))
     }
   }
 
   private onDiagnostics(server: Server, params: LspPublishDiagnostics, channel: 'pull' | 'push'): void {
-    const doc = this.docs.get(normalizeUri(params.uri))
-    if (!doc || !doc.servers.includes(server)) {
+    const uri = normalizeUri(params.uri)
+    const doc = this.docs.get(uri)
+    if (doc && !doc.servers.includes(server)) {
       return
     }
     const items = params.diagnostics.map((item) => ({
@@ -935,6 +1065,13 @@ export class Registry {
       ...(item.code !== undefined ? { code: String(item.code) } : {}),
       ...(item.tags?.length ? { tags: item.tags } : {})
     }))
+    if (!doc) {
+      if (server.state !== 'stopped' && channel === 'push') {
+        this.setOutside(server, uri, items)
+        this.options.post.changed?.()
+      }
+      return
+    }
     doc.diagnostics.set(server, { ...doc.diagnostics.get(server), [channel]: items })
     this.schedulePost(doc)
   }
@@ -956,24 +1093,49 @@ export class Registry {
           this.options.post.diagnostics(file.panel, fileId, items)
         }
       }
+      this.options.post.changed?.()
     }, DIAGNOSTICS_DELAY_MS)
   }
 
-  // kotlin-lsp both pushes and answers pulls with the same items, so equal items count once.
   private mergedDiagnostics(doc: Doc): DiagnosticItem[] {
-    const seen = new Set<string>()
-    const all = [
+    const all = uniqueDiagnostics([
       ...[...doc.diagnostics.values()].flatMap((entry) => [...(entry.pull ?? []), ...(entry.push ?? [])]),
       ...[...doc.lints.values()].flat()
-    ].filter((item) => {
-      const { start, end } = item.range
-      const key = `${start.line}:${start.character}:${end.line}:${end.character}:${item.severity}:${item.message}`
-      return !seen.has(key) && !!seen.add(key)
-    })
+    ])
     if (all.length <= MAX_DIAGNOSTICS) {
       return all
     }
     return all.sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity)).slice(0, MAX_DIAGNOSTICS)
+  }
+}
+
+function resolves(capabilities: Capabilities | null): boolean {
+  return capabilities?.completionProvider?.resolveProvider === true
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer within ${ms} ms`)), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+// kotlin-lsp both pushes and answers pulls with the same items, so equal items count once.
+function uniqueDiagnostics(items: DiagnosticItem[]): DiagnosticItem[] {
+  const seen = new Set<string>()
+  return items.filter((item) => {
+    const { start, end } = item.range
+    const key = `${start.line}:${start.character}:${end.line}:${end.character}:${item.severity}:${item.message}`
+    return !seen.has(key) && !!seen.add(key)
+  })
+}
+
+function pathOf(uri: string): string {
+  try {
+    return fileURLToPath(uri)
+  } catch {
+    return ''
   }
 }
 
@@ -983,13 +1145,17 @@ function wantsFullText(capabilities: Capabilities | null): boolean {
   return (typeof sync === 'number' ? sync : sync?.change) === 1
 }
 
-function featuresOf(capabilities: Capabilities | null): ServerFeatures {
-  const completion = capabilities?.completionProvider
+function featuresOf(capabilities: Capabilities | null, assists: (Capabilities | null)[] = []): ServerFeatures {
+  const completions = [capabilities, ...assists].flatMap((entry) => (entry?.completionProvider ? [entry.completionProvider] : []))
   const signature = capabilities?.signatureHelpProvider
   return {
-    completion: completion
-      ? { triggers: completion.triggerCharacters ?? [], resolve: completion.resolveProvider === true }
-      : null,
+    completion:
+      completions.length > 0
+        ? {
+            triggers: [...new Set(completions.flatMap((entry) => entry.triggerCharacters ?? []))],
+            resolve: completions.some((entry) => entry.resolveProvider === true)
+          }
+        : null,
     signature: signature
       ? { triggers: signature.triggerCharacters ?? [], retriggers: signature.retriggerCharacters ?? [] }
       : null,
