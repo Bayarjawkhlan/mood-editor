@@ -1,17 +1,25 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
-import { extname, join } from 'node:path'
+import { dirname, extname, join } from 'node:path'
 import { type TextEdit, textEdits } from '../diff.ts'
+import { findExecutable } from './env.ts'
 import { ruffBinary } from './lsp/servers.ts'
-import { foldersBetween } from './roots.ts'
+import { cargoEdition, foldersBetween } from './roots.ts'
 
-export type ProjectFormatter = { kind: 'oxfmt' | 'biome' | 'prettier' | 'ruff'; bin: string; cwd: string }
+export type ProjectFormatter = {
+  kind: 'oxfmt' | 'biome' | 'prettier' | 'ruff' | 'rustfmt' | 'taplo'
+  bin: string
+  cwd: string
+  edition?: string
+}
+
+type ScriptFormatter = Exclude<ProjectFormatter['kind'], 'ruff' | 'rustfmt' | 'taplo'>
 
 const PYTHON_EXTENSIONS = ['.py', '.pyi']
 
 const SCRIPT_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']
 
-const CONFIGS: { kind: Exclude<ProjectFormatter['kind'], 'ruff'>; files: string[]; extensions: string[] }[] = [
+const CONFIGS: { kind: ScriptFormatter; files: string[]; extensions: string[] }[] = [
   {
     kind: 'oxfmt',
     files: ['.oxfmtrc.json', '.oxfmtrc.jsonc', 'oxfmt.config.ts', 'oxfmt.config.mts', 'oxfmt.config.js', 'oxfmt.config.mjs'],
@@ -62,7 +70,7 @@ export function projectFormatter(root: string, file: string): ProjectFormatter |
   return null
 }
 
-function configured(dir: string, kind: Exclude<ProjectFormatter['kind'], 'ruff'>, files: string[]): boolean {
+function configured(dir: string, kind: ScriptFormatter, files: string[]): boolean {
   if (kind === 'prettier' && packageHasPrettier(join(dir, 'package.json'))) {
     return true
   }
@@ -114,6 +122,10 @@ export function formatterArgs(formatter: ProjectFormatter, file: string): string
       return ['--stdin-filepath', file]
     case 'ruff':
       return ['format', '--stdin-filename', file, '-']
+    case 'rustfmt':
+      return ['--emit', 'stdout', ...(formatter.edition ? ['--edition', formatter.edition] : [])]
+    case 'taplo':
+      return ['fmt', '-']
   }
 }
 
@@ -170,7 +182,8 @@ export type FormatRequest = {
 export type FormatResult = { edits: TextEdit[]; by: string } | { edits: []; skipped: string }
 
 // One formatter for Mood tabs and the save hook, so both give the same output. A project's own
-// formatter is the repo's code, so it runs only in a trusted repo; ruff runs none, so it always may.
+// formatter is the repo's code, so it runs only in a trusted repo; ruff, rustfmt and taplo run
+// none, so they always may.
 export async function formatText(request: FormatRequest): Promise<FormatResult> {
   const formatter = chooseFormatter(request)
   if (formatter) {
@@ -188,9 +201,20 @@ export async function formatText(request: FormatRequest): Promise<FormatResult> 
 }
 
 function chooseFormatter(request: FormatRequest): ProjectFormatter | null {
-  if (PYTHON_EXTENSIONS.includes(extname(request.file))) {
+  const extension = extname(request.file)
+  if (PYTHON_EXTENSIONS.includes(extension)) {
     const bin = ruffBinary(request)
     return bin ? { kind: 'ruff', bin, cwd: request.root } : null
+  }
+  // Both read their config from the folder they run in, upwards, as they do on the command line.
+  if (extension === '.rs') {
+    const bin = findExecutable('rustfmt', request.path)
+    const edition = cargoEdition(request.file, request.workspaceRoot)
+    return bin ? { kind: 'rustfmt', bin, cwd: dirname(request.file), ...(edition ? { edition } : {}) } : null
+  }
+  if (extension === '.toml') {
+    const bin = findExecutable('taplo', request.path)
+    return bin ? { kind: 'taplo', bin, cwd: dirname(request.file) } : null
   }
   return request.trusted ? projectFormatter(request.root, request.file) : null
 }

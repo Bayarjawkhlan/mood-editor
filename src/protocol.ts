@@ -98,6 +98,8 @@ declare module 'orca' {
       state: ServerState
       detail?: string
       features?: ServerFeatures
+      // Work a ready server still does, such as rust-analyzer's "indexing 40%".
+      progress?: string
     }
     reveal: { fileId: string; range: Range }
     trusted: { trustKey: string; trust: TrustState }

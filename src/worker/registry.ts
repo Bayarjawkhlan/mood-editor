@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
+import { type FSWatcher, watch } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { sep } from 'node:path'
+import { basename, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { TextEdit } from '../diff.ts'
 import type { DiagnosticItem, ServerFeatures, ServerState, Severity, TextChange } from '../protocol.ts'
@@ -8,7 +9,13 @@ import { LspConnection } from './lsp/connection.ts'
 import { type ServerContext, type ServerDef, lintersFor } from './lsp/servers.ts'
 import { applyChanges } from './text.ts'
 
-export type StatusPost = { server: string; state: ServerState; detail?: string; features?: ServerFeatures }
+export type StatusPost = {
+  server: string
+  state: ServerState
+  detail?: string
+  features?: ServerFeatures
+  progress?: string
+}
 
 export type Post = {
   diagnostics(panel: string, fileId: string, items: DiagnosticItem[]): void
@@ -32,7 +39,13 @@ type Server = {
   startedAt: number
   crashes: number
   restartTimer: ReturnType<typeof setTimeout> | null
+  progress: Map<string, Progress>
+  progressTimer: ReturnType<typeof setTimeout> | null
 }
+
+type Progress = { title: string; percentage?: number; at: number }
+
+type DirWatch = { watcher: FSWatcher; docs: Map<string, Doc> }
 
 type Doc = {
   uri: string
@@ -47,7 +60,9 @@ type Doc = {
   servers: Server[]
   opened: Set<Server>
   files: Set<string>
-  diagnostics: Map<Server, DiagnosticItem[]>
+  // Pulled and pushed diagnostics are kept apart: rust-analyzer answers pulls with its own
+  // and pushes clippy's.
+  diagnostics: Map<Server, { pull?: DiagnosticItem[]; push?: DiagnosticItem[] }>
   postTimer: ReturnType<typeof setTimeout> | null
 }
 
@@ -93,15 +108,28 @@ const DIAGNOSTICS_DELAY_MS = 100
 
 // Servers that only answer pull requests (vscode-eslint) are asked this long after a change.
 const PULL_DELAY_MS = 200
+const PULL_RETRY_MS = 500
+const PULL_RETRY_MAX_MS = 5000
+
+const SERVER_CANCELLED = -32802
+const CONTENT_MODIFIED = -32801
 
 // Posts are capped at 256 KiB; errors come first when a file has more than this.
 const MAX_DIAGNOSTICS = 500
+
+// Posts are capped at 200 per 10 s per plugin, and rust-analyzer reports progress per crate.
+const PROGRESS_POST_MS = 1000
+
+// An editor save writes the file once; a formatter or a git checkout can write it several times.
+const SAVE_SETTLE_MS = 300
 
 export class Registry {
   private readonly servers = new Map<string, Server>()
   private readonly docs = new Map<string, Doc>()
   private readonly files = new Map<string, OpenFile>()
   private readonly pulls = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly watches = new Map<string, DirWatch>()
+  private readonly saves = new Map<string, ReturnType<typeof setTimeout>>()
   private nextFile = 1
 
   constructor(private readonly options: RegistryOptions) {}
@@ -375,6 +403,72 @@ export class Registry {
       doc.servers.push(server)
       this.sendOpen(server, doc)
     }
+    if (doc.servers.some((server) => server.def.didSave)) {
+      this.watch(doc)
+    }
+  }
+
+  // Orca tells the worker nothing about saves, so a change on disk stands in for one. The folder
+  // is watched rather than the file, since a save can replace the file.
+  private watch(doc: Doc): void {
+    const dir = dirname(doc.path)
+    let entry = this.watches.get(dir)
+    if (!entry) {
+      let watcher: FSWatcher
+      try {
+        watcher = watch(dir, (_event, name) => this.onDiskChange(dir, name))
+      } catch (error) {
+        this.options.log(`cannot watch ${dir}: ${(error as Error).message}`)
+        return
+      }
+      watcher.on('error', () => this.unwatchDir(dir))
+      entry = { watcher, docs: new Map() }
+      this.watches.set(dir, entry)
+    }
+    entry.docs.set(basename(doc.path), doc)
+  }
+
+  private unwatch(doc: Doc): void {
+    const dir = dirname(doc.path)
+    const entry = this.watches.get(dir)
+    if (entry?.docs.get(basename(doc.path)) === doc) {
+      entry.docs.delete(basename(doc.path))
+      if (entry.docs.size === 0) {
+        this.unwatchDir(dir)
+      }
+    }
+    clearTimeout(this.saves.get(doc.uri))
+    this.saves.delete(doc.uri)
+  }
+
+  private unwatchDir(dir: string): void {
+    this.watches.get(dir)?.watcher.close()
+    this.watches.delete(dir)
+  }
+
+  private onDiskChange(dir: string, name: string | null): void {
+    const entry = this.watches.get(dir)
+    const docs = name ? [entry?.docs.get(name)] : [...(entry?.docs.values() ?? [])]
+    for (const doc of docs) {
+      if (!doc) {
+        continue
+      }
+      clearTimeout(this.saves.get(doc.uri))
+      this.saves.set(
+        doc.uri,
+        setTimeout(() => {
+          this.saves.delete(doc.uri)
+          if (this.docs.get(doc.uri) !== doc) {
+            return
+          }
+          for (const server of doc.servers) {
+            if (server.def.didSave && doc.opened.has(server) && server.connection?.running) {
+              server.connection.notify('textDocument/didSave', { textDocument: { uri: doc.uri } })
+            }
+          }
+        }, SAVE_SETTLE_MS)
+      )
+    }
   }
 
   private sendOpen(server: Server, doc: Doc): void {
@@ -390,7 +484,7 @@ export class Registry {
     })
   }
 
-  private schedulePull(server: Server, doc: Doc): void {
+  private schedulePull(server: Server, doc: Doc, retry = 0): void {
     if (!server.capabilities?.diagnosticProvider) {
       return
     }
@@ -412,11 +506,20 @@ export class Registry {
           )
           .then((report) => {
             if (report?.kind === 'full' && report.items) {
-              this.onDiagnostics(server, { uri: doc.uri, diagnostics: report.items })
+              this.onDiagnostics(server, { uri: doc.uri, diagnostics: report.items }, 'pull')
             }
           })
-          .catch((error: Error) => this.options.log(`[${server.def.id}] ${error.message}`))
-      }, PULL_DELAY_MS)
+          .catch((error: Error & { code?: number }) => {
+            // rust-analyzer cancels pulls until it has indexed; LSP asks the client to ask again.
+            if (error.code === SERVER_CANCELLED || error.code === CONTENT_MODIFIED) {
+              if (!this.pulls.has(key)) {
+                this.schedulePull(server, doc, retry + 1)
+              }
+              return
+            }
+            this.options.log(`[${server.def.id}] ${error.message}`)
+          })
+      }, retry === 0 ? PULL_DELAY_MS : Math.min(PULL_RETRY_MS * 2 ** (retry - 1), PULL_RETRY_MAX_MS))
     )
   }
 
@@ -446,6 +549,7 @@ export class Registry {
 
   private dropDoc(doc: Doc): void {
     this.docs.delete(doc.uri)
+    this.unwatch(doc)
     if (doc.postTimer) {
       clearTimeout(doc.postTimer)
     }
@@ -518,7 +622,9 @@ export class Registry {
       idleSince: null,
       startedAt: Date.now(),
       crashes,
-      restartTimer: null
+      restartTimer: null,
+      progress: new Map(),
+      progressTimer: null
     }
     const command = def.command(server.context)
     if ('missing' in command) {
@@ -555,8 +661,9 @@ export class Registry {
     const connection = new LspConnection(child, (message) => this.options.log(`[${def.id}] ${message}`))
     server.connection = connection
     connection.onNotification('textDocument/publishDiagnostics', (params) =>
-      this.onDiagnostics(server, params as LspPublishDiagnostics)
+      this.onDiagnostics(server, params as LspPublishDiagnostics, 'push')
     )
+    connection.onNotification('$/progress', (params) => this.onProgress(server, params as LspProgress))
     connection.onNotification('window/logMessage', (params) => {
       const { type, message } = params as { type: number; message: string }
       if (type <= 2) {
@@ -649,17 +756,51 @@ export class Registry {
   }
 
   private statusOf(server: Server): StatusPost {
+    const progress = server.state === 'ready' ? describeProgress(server.progress) : null
     return {
       server: server.def.name,
       state: server.state,
       ...(server.detail ? { detail: server.detail } : {}),
-      ...(server.def.role === 'main' && server.state === 'ready' ? { features: featuresOf(server.capabilities) } : {})
+      ...(server.def.role === 'main' && server.state === 'ready' ? { features: featuresOf(server.capabilities) } : {}),
+      ...(progress ? { progress } : {})
+    }
+  }
+
+  private onProgress(server: Server, params: LspProgress): void {
+    const token = String(params?.token)
+    const value = params?.value
+    if (!value || typeof value !== 'object') {
+      return
+    }
+    if (value.kind === 'end') {
+      server.progress.delete(token)
+    } else {
+      const previous = server.progress.get(token)
+      const title = value.title ?? previous?.title
+      if (!title) {
+        return
+      }
+      const percentage = typeof value.percentage === 'number' ? Math.round(value.percentage) : previous?.percentage
+      server.progress.set(token, { title, ...(percentage !== undefined ? { percentage } : {}), at: Date.now() })
+    }
+    if (!server.progressTimer) {
+      server.progressTimer = setTimeout(() => {
+        server.progressTimer = null
+        if (server.state === 'ready') {
+          this.broadcast(server)
+        }
+      }, PROGRESS_POST_MS)
     }
   }
 
   // Ends the process but keeps its documents and tabs; the caller attaches them elsewhere.
   private halt(server: Server): void {
     server.state = 'stopped'
+    if (server.progressTimer) {
+      clearTimeout(server.progressTimer)
+      server.progressTimer = null
+    }
+    server.progress.clear()
     if (server.restartTimer) {
       clearTimeout(server.restartTimer)
       server.restartTimer = null
@@ -702,22 +843,20 @@ export class Registry {
     }
   }
 
-  private onDiagnostics(server: Server, params: LspPublishDiagnostics): void {
+  private onDiagnostics(server: Server, params: LspPublishDiagnostics, channel: 'pull' | 'push'): void {
     const doc = this.docs.get(normalizeUri(params.uri))
     if (!doc || !doc.servers.includes(server)) {
       return
     }
-    doc.diagnostics.set(
-      server,
-      params.diagnostics.map((item) => ({
-        range: item.range,
-        severity: SEVERITIES[(item.severity ?? 1) - 1] ?? 'error',
-        message: item.message,
-        ...(item.source ? { source: item.source } : {}),
-        ...(item.code !== undefined ? { code: String(item.code) } : {}),
-        ...(item.tags?.length ? { tags: item.tags } : {})
-      }))
-    )
+    const items = params.diagnostics.map((item) => ({
+      range: item.range,
+      severity: SEVERITIES[(item.severity ?? 1) - 1] ?? 'error',
+      message: item.message,
+      ...(item.source ? { source: item.source } : {}),
+      ...(item.code !== undefined ? { code: String(item.code) } : {}),
+      ...(item.tags?.length ? { tags: item.tags } : {})
+    }))
+    doc.diagnostics.set(server, { ...doc.diagnostics.get(server), [channel]: items })
     this.schedulePost(doc)
   }
 
@@ -742,7 +881,7 @@ export class Registry {
   }
 
   private mergedDiagnostics(doc: Doc): DiagnosticItem[] {
-    const all = [...doc.diagnostics.values()].flat()
+    const all = [...doc.diagnostics.values()].flatMap((entry) => [...(entry.pull ?? []), ...(entry.push ?? [])])
     if (all.length <= MAX_DIAGNOSTICS) {
       return all
     }
@@ -782,6 +921,26 @@ export function configurationSection(settings: Record<string, unknown>, item: un
   return value
 }
 
+// The latest piece of work still running, e.g. "indexing 40%".
+function describeProgress(progress: Map<string, Progress>): string | null {
+  let latest: Progress | null = null
+  for (const entry of progress.values()) {
+    if (!latest || entry.at >= latest.at) {
+      latest = entry
+    }
+  }
+  if (!latest) {
+    return null
+  }
+  const title = latest.title.toLowerCase()
+  return latest.percentage !== undefined ? `${title} ${latest.percentage}%` : title
+}
+
+type LspProgress = {
+  token: string | number
+  value?: { kind?: 'begin' | 'report' | 'end'; title?: string; percentage?: number }
+}
+
 type LspPublishDiagnostics = {
   uri: string
   diagnostics: {
@@ -807,7 +966,7 @@ function normalizeUri(uri: string): string {
 const CLIENT_CAPABILITIES = {
   general: { positionEncodings: ['utf-16'] },
   textDocument: {
-    synchronization: { didSave: false, dynamicRegistration: false },
+    synchronization: { didSave: true, dynamicRegistration: false },
     publishDiagnostics: { relatedInformation: false, versionSupport: false, tagSupport: { valueSet: [1, 2] } },
     hover: { contentFormat: ['markdown', 'plaintext'] },
     definition: { linkSupport: true },
@@ -833,6 +992,7 @@ const CLIENT_CAPABILITIES = {
     formatting: { dynamicRegistration: false },
     diagnostic: { dynamicRegistration: false, relatedDocumentSupport: false }
   },
+  window: { workDoneProgress: true },
   workspace: {
     configuration: true,
     workspaceFolders: true,

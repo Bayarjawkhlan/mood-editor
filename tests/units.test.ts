@@ -135,6 +135,14 @@ test('each formatter reads the text from stdin with the file path for its option
   assert.deepEqual(formatterArgs({ kind: 'oxfmt', bin: 'oxfmt', cwd: '/' }, '/p/a.ts'), ['--stdin-filepath=/p/a.ts'])
   assert.deepEqual(formatterArgs({ kind: 'biome', bin: 'biome', cwd: '/' }, '/p/a.ts'), ['format', '--stdin-file-path=/p/a.ts'])
   assert.deepEqual(formatterArgs({ kind: 'prettier', bin: 'prettier', cwd: '/' }, '/p/a.ts'), ['--stdin-filepath', '/p/a.ts'])
+  assert.deepEqual(formatterArgs({ kind: 'rustfmt', bin: 'rustfmt', cwd: '/', edition: '2021' }, '/p/a.rs'), [
+    '--emit',
+    'stdout',
+    '--edition',
+    '2021'
+  ])
+  assert.deepEqual(formatterArgs({ kind: 'rustfmt', bin: 'rustfmt', cwd: '/' }, '/p/a.rs'), ['--emit', 'stdout'])
+  assert.deepEqual(formatterArgs({ kind: 'taplo', bin: 'taplo', cwd: '/' }, '/p/Cargo.toml'), ['fmt', '-'])
 })
 
 test('the save hook reads indentation from the text', () => {
@@ -185,6 +193,18 @@ test('virtualenvs, site-packages and the Python stdlib are read-only', () => {
   assert.equal(isReadOnlyPath('/w/env/lib/python3.12/site-packages/x.py', workspace), true)
   assert.equal(isReadOnlyPath('/w/.local/share/uv/python/cpython-3.13/lib/python3.13/os.py', workspace), true)
   assert.equal(isReadOnlyPath('/w/lib/pythonic.py', workspace), false)
+})
+
+test('crate sources and the Rust standard library are read-only', () => {
+  const home = { id: 'h', path: '/Users/me' }
+  assert.equal(isReadOnlyPath('/Users/me/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tauri-2.13.0/src/lib.rs', home), true)
+  assert.equal(isReadOnlyPath('/Users/me/.cargo/git/checkouts/wry-1a2b/3c4d/src/lib.rs', home), true)
+  assert.equal(
+    isReadOnlyPath('/Users/me/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/alloc/src/string.rs', home),
+    true
+  )
+  assert.equal(isReadOnlyPath('/Users/me/code/app/src/main.rs', home), false)
+  assert.equal(isReadOnlyPath('/Users/me/.cargo/config.toml', home), false)
 })
 
 test('path search prefers the file name, then any order of the letters', () => {

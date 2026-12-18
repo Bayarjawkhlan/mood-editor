@@ -1,5 +1,8 @@
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, relative, sep } from 'node:path'
+import { findExecutable, toolPath } from './env.ts'
+import { isInside } from './workspaces.ts'
 
 // Folders from the workspace root down to the file's own folder, topmost first.
 export function foldersBetween(workspaceRoot: string, file: string): string[] {
@@ -75,6 +78,110 @@ function isUvWorkspace(pyproject: string): boolean {
     return /^\s*\[tool\.uv\.workspace\]/m.test(readFileSync(pyproject, 'utf8'))
   } catch {
     return false
+  }
+}
+
+const RUST_ROOT_TTL_MS = 10_000
+const rustRoots = new Map<string, { root: string; at: number }>()
+
+// The cargo workspace root, so one rust-analyzer serves every member. Every open asks for the
+// root more than once, so cargo's answer is kept for a few seconds.
+export function rustRoot(workspaceRoot: string, file: string, path = toolPath()): string {
+  const dir = dirname(file)
+  const cached = rustRoots.get(dir)
+  if (cached && Date.now() - cached.at < RUST_ROOT_TTL_MS) {
+    return cached.root
+  }
+  const located = inWorkspace(cargoWorkspace(dir, path), workspaceRoot)
+  const root =
+    located ??
+    [...foldersBetween(workspaceRoot, file)].reverse().find((folder) => existsSync(join(folder, 'Cargo.toml'))) ??
+    workspaceRoot
+  rustRoots.set(dir, { root, at: Date.now() })
+  return root
+}
+
+// cargo answers with the real path; the workspace may be reached through a symlink (/var on macOS).
+function inWorkspace(located: string | null, workspaceRoot: string): string | null {
+  if (!located) {
+    return null
+  }
+  if (isInside(located, workspaceRoot)) {
+    return located
+  }
+  try {
+    const real = realpathSync(workspaceRoot)
+    return isInside(located, real) ? join(workspaceRoot, relative(real, located)) : null
+  } catch {
+    return null
+  }
+}
+
+function cargoWorkspace(dir: string, path: string): string | null {
+  const cargo = findExecutable('cargo', path)
+  if (!cargo) {
+    return null
+  }
+  try {
+    const manifest = execFileSync(cargo, ['locate-project', '--workspace', '--message-format', 'plain'], {
+      cwd: dir,
+      // A rust-toolchain.toml naming a missing toolchain would make rustup download it here.
+      env: { ...process.env, PATH: path, RUSTUP_AUTO_INSTALL: '0' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+      encoding: 'utf8'
+    }).trim()
+    return manifest.endsWith('Cargo.toml') ? dirname(manifest) : null
+  } catch {
+    return null
+  }
+}
+
+// The edition `cargo fmt` would pass: the package's own, or its workspace's when it inherits.
+export function cargoEdition(file: string, stopAt: string): string | null {
+  const manifests = [...foldersBetween(stopAt, file)]
+    .reverse()
+    .map((dir) => join(dir, 'Cargo.toml'))
+    .filter((manifest) => existsSync(manifest))
+  const own = manifests[0]
+  if (!own) {
+    return null
+  }
+  const pkg = tomlSection(readText(own), 'package')
+  if (pkg === null) {
+    return null
+  }
+  const edition = /^\s*edition\s*=\s*["'](\d{4})["']/m.exec(pkg)?.[1]
+  if (edition) {
+    return edition
+  }
+  if (!/^\s*edition(\.workspace\s*=\s*true|\s*=\s*\{\s*workspace\s*=\s*true)/m.test(pkg)) {
+    return '2015'
+  }
+  for (const manifest of manifests) {
+    const inherited = /^\s*edition\s*=\s*["'](\d{4})["']/m.exec(tomlSection(readText(manifest), 'workspace.package') ?? '')?.[1]
+    if (inherited) {
+      return inherited
+    }
+  }
+  return null
+}
+
+function tomlSection(text: string, name: string): string | null {
+  const header = new RegExp(`^\\s*\\[${name.replace('.', '\\.')}\\]\\s*(#.*)?$`, 'm').exec(text)
+  if (!header) {
+    return null
+  }
+  const rest = text.slice(header.index + header[0].length)
+  const next = /^\s*\[/m.exec(rest)
+  return next ? rest.slice(0, next.index) : rest
+}
+
+function readText(file: string): string {
+  try {
+    return readFileSync(file, 'utf8')
+  } catch {
+    return ''
   }
 }
 

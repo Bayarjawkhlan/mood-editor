@@ -2,7 +2,15 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { projectTypescript, pythonRoot, pythonVenv, sitePackages, typescriptRoot } from '../src/worker/roots.ts'
+import {
+  cargoEdition,
+  projectTypescript,
+  pythonRoot,
+  pythonVenv,
+  rustRoot,
+  sitePackages,
+  typescriptRoot
+} from '../src/worker/roots.ts'
 
 function tree(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), 'mood-roots-'))
@@ -41,6 +49,46 @@ test('the nearest project typescript wins', () => {
     'apps/web/src/main.ts': ''
   })
   assert.equal(projectTypescript(root, join(root, 'apps/web/src/main.ts')), join(root, 'apps/web/node_modules/typescript/lib'))
+})
+
+const CARGO_WORKSPACE = '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n\n[workspace.package]\nedition = "2021"\n'
+
+function crate(name: string, edition: string): string {
+  return `[package]\nname = "${name}"\nversion = "0.1.0"\n${edition}\n\n[dependencies]\n`
+}
+
+test('a cargo workspace gets one Rust root for every member', () => {
+  const root = tree({
+    'Cargo.toml': CARGO_WORKSPACE,
+    'crates/core/Cargo.toml': crate('core', 'edition.workspace = true'),
+    'crates/core/src/lib.rs': '',
+    'crates/app/Cargo.toml': crate('app', 'edition = "2024"'),
+    'crates/app/src/main.rs': ''
+  })
+  assert.equal(rustRoot(root, join(root, 'crates/core/src/lib.rs')), root)
+  assert.equal(rustRoot(root, join(root, 'crates/app/src/main.rs')), root)
+})
+
+test('without cargo the nearest Cargo.toml is the Rust root', () => {
+  const root = tree({ 'Cargo.toml': CARGO_WORKSPACE, 'crates/core/Cargo.toml': crate('core', ''), 'crates/core/src/lib.rs': '' })
+  assert.equal(rustRoot(root, join(root, 'crates/core/src/lib.rs'), '/nowhere'), join(root, 'crates/core'))
+  const loose = tree({ 'scratch/a.rs': '' })
+  assert.equal(rustRoot(loose, join(loose, 'scratch/a.rs'), '/nowhere'), loose)
+})
+
+test("rustfmt gets the package's edition, inherited from the workspace when it says so", () => {
+  const root = tree({
+    'Cargo.toml': CARGO_WORKSPACE,
+    'crates/core/Cargo.toml': crate('core', 'edition.workspace = true'),
+    'crates/app/Cargo.toml': crate('app', 'edition = "2024"'),
+    'crates/old/Cargo.toml': crate('old', ''),
+    'crates/table/Cargo.toml': crate('table', 'edition = { workspace = true }')
+  })
+  assert.equal(cargoEdition(join(root, 'crates/core/src/lib.rs'), root), '2021')
+  assert.equal(cargoEdition(join(root, 'crates/app/src/main.rs'), root), '2024')
+  assert.equal(cargoEdition(join(root, 'crates/old/src/lib.rs'), root), '2015')
+  assert.equal(cargoEdition(join(root, 'crates/table/src/lib.rs'), root), '2021')
+  assert.equal(cargoEdition(join(root, 'loose.rs'), join(root, 'crates')), null)
 })
 
 const UV_WORKSPACE = '[project]\nname = "mono"\n\n[tool.uv.workspace]\nmembers = ["packages/*"]\n'

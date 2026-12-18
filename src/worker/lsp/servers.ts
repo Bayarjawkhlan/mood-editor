@@ -1,8 +1,17 @@
-import { accessSync, constants, existsSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, extname, join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, extname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { findExecutable } from '../env.ts'
-import { foldersBetween, projectTypescript, pythonRoot, pythonVenv, sitePackages, typescriptRoot } from '../roots.ts'
+import {
+  foldersBetween,
+  projectTypescript,
+  pythonRoot,
+  pythonVenv,
+  rustRoot,
+  sitePackages,
+  typescriptRoot
+} from '../roots.ts'
 
 export type ServerContext = { workspaceRoot: string; root: string; file: string; path: string; trusted: boolean }
 
@@ -13,6 +22,8 @@ export type ServerDef = {
   role: 'main' | 'linter'
   // A linter runs the repo's own code (config, plugins), so it never starts in an untrusted repo.
   needsTrust: boolean
+  // Sent textDocument/didSave when the file changes on disk: rust-analyzer runs clippy then.
+  didSave?: boolean
   install: string
   extensions: Record<string, string>
   root(workspaceRoot: string, file: string): string
@@ -234,13 +245,95 @@ export function ruffBinary(context: { workspaceRoot: string; root: string; trust
   return findExecutable('ruff', context.path)
 }
 
-export const SERVERS: ServerDef[] = [typescript, eslint, oxlint, pyright, ruff]
+const RUST_ANALYZER_INSTALL = 'rustup component add rust-analyzer'
+
+const rustAnalyzer: ServerDef = {
+  id: 'rust-analyzer',
+  name: 'rust-analyzer',
+  role: 'main',
+  needsTrust: false,
+  didSave: true,
+  install: RUST_ANALYZER_INSTALL,
+  extensions: { '.rs': 'rust' },
+  root: (workspaceRoot, file) => rustRoot(workspaceRoot, file),
+  applies: () => true,
+  command({ root, path }) {
+    const command = findExecutable('rust-analyzer', path)
+    if (!command || !rustupHas(command, 'rust-analyzer', root, path)) {
+      return { missing: `rust-analyzer is not installed. Install it with: ${RUST_ANALYZER_INSTALL}` }
+    }
+    return { command, args: [] }
+  },
+  initializationOptions: ({ trusted }) => rustAnalyzerConfig(trusted),
+  settings: ({ trusted }) => ({ 'rust-analyzer': rustAnalyzerConfig(trusted) })
+}
+
+// Build scripts, proc macros and clippy all compile and run the repo's own code.
+function rustAnalyzerConfig(trusted: boolean): Record<string, unknown> {
+  return {
+    check: { command: 'clippy' },
+    checkOnSave: trusted,
+    cargo: { buildScripts: { enable: trusted } },
+    procMacro: { enable: trusted }
+  }
+}
+
+// ~/.cargo/bin holds rustup's proxy for rust-analyzer even when the component is not installed,
+// and the proxy then exits at once.
+function rustupHas(command: string, tool: string, cwd: string, path: string): boolean {
+  const rustup = join(dirname(command), 'rustup')
+  let proxy: boolean
+  try {
+    // rustup links its proxies to itself, by symlink or by hard link.
+    proxy = basename(realpathSync(command)) === 'rustup' || statSync(command).ino === statSync(rustup).ino
+  } catch {
+    proxy = false
+  }
+  if (!proxy) {
+    return true
+  }
+  try {
+    execFileSync(rustup, ['which', tool], {
+      cwd,
+      env: { ...process.env, PATH: path, RUSTUP_AUTO_INSTALL: '0' },
+      stdio: 'ignore',
+      timeout: 5000
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+const TAPLO_INSTALL = 'brew install taplo'
+
+const taplo: ServerDef = {
+  id: 'taplo',
+  name: 'Taplo',
+  role: 'main',
+  // Taplo reads the repo's .taplo.toml and schemas but runs none of its code.
+  needsTrust: false,
+  install: TAPLO_INSTALL,
+  extensions: { '.toml': 'toml' },
+  root: (workspaceRoot) => workspaceRoot,
+  applies: () => true,
+  command({ path }) {
+    const command = findExecutable('taplo', path)
+    return command ? { command, args: ['lsp', 'stdio'] } : { missing: `taplo is not on PATH. Install it with: ${TAPLO_INSTALL}` }
+  },
+  initializationOptions: () => ({}),
+  settings: () => ({})
+}
+
+export const SERVERS: ServerDef[] = [typescript, eslint, oxlint, pyright, ruff, rustAnalyzer, taplo]
 
 // customEditors ids in orca-plugin.json: which files a tab of each may hold, and the language it
 // highlights before its file is known.
 const EDITORS: Record<string, { server: ServerDef; languageId: string }> = {
   typescript: { server: typescript, languageId: 'typescriptreact' },
-  python: { server: pyright, languageId: 'python' }
+  python: { server: pyright, languageId: 'python' },
+  rust: { server: rustAnalyzer, languageId: 'rust' },
+  toml: { server: taplo, languageId: 'toml' }
 }
 
 export function extensionsForEditor(editor: string): Set<string> {
