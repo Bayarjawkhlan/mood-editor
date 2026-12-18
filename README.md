@@ -68,7 +68,9 @@ neither way needs `pnpm install` or a build.
 - Cmd+Click or F12 goes to a definition. A file in the same workspace opens in its own tab at the
   definition; a file outside it (a global TypeScript lib, pyright's typeshed stubs, a crate in
   `~/.cargo/registry/src`, Rust's standard library, a Swift SDK interface, or a Kotlin library's
-  sources jar in `~/.gradle/caches`, for example) opens in a read-only peek.
+  sources jar in `~/.gradle/caches`, for example) opens in a read-only peek. A peek shows only a
+  file that this tab's own definition or references answer named, and reads only the lines around
+  the target.
   Files in `node_modules`, `.venv`, `site-packages`, Python's stdlib, TypeScript's `lib.*.d.ts`,
   `~/.cargo/registry/src`, `~/.cargo/git/checkouts`, the toolchain's `lib/rustlib/src`,
   `~/.gradle/caches`, `~/.m2/repository`, SwiftPM checkouts (`.build/checkouts`, DerivedData's
@@ -123,7 +125,9 @@ Gradle build: the topmost folder with `settings.gradle(.kts)`, else the nearest
 `build.gradle(.kts)`. For Swift it is the nearest folder with a `Package.swift`, an `.xcodeproj`
 or an `.xcworkspace`.
 A crashed server restarts after 1 s, 5 s and 30 s, then gives up
-and says so in the status line.
+and says so in the status line; one that has not answered `initialize` within 60 s counts as
+crashed. Each server runs in its own process group, which is stopped with it (tsserver included),
+and when the worker stops every group is signalled within about a second.
 
 ## Trust
 
@@ -176,13 +180,14 @@ JSON, CSS, SCSS, Less, HTML and YAML follow the same rule: Prettier formats all 
 JSON and CSS, and otherwise their language server does. Lockfiles (`package-lock.json`,
 `pnpm-lock.yaml`, `Cargo.lock` and the like) are never formatted.
 Mood tabs format when Orca saves them; other editors' saves are formatted through the
-`editor.save.before` hook when no Mood tab has the file open.
+`editor.save.before` hook when no Mood tab has the file open. A Mood tab tells the worker when it
+closes; one that has not checked in for 45 s no longer counts as open.
 
 ## Settings and commands
 
 | Setting | Default | |
 | --- | --- | --- |
-| Server cap | 6 | Language servers running at once; the least recently used one stops first. |
+| Server cap | 6 | Language servers running at once; the least recently used one stops first, and its tabs say so until you type in one or click its status line. Servers that gave up do not count. |
 | Format on save | on | |
 | Extra PATH | empty | Folders searched before PATH, separated by `:`, commas or new lines. |
 
@@ -261,6 +266,11 @@ Cmd+Click into the standard library opens.
   - Phase 5: clicking a problem in the Problems panel, the status bar item and its restart, the
     references list, Orca's theme colours in light and dark, Tailwind completion.
   - Phase 6: an install from Git into a fresh Orca profile.
+  - Review fixes: two Mood tabs of one file typing in turn (no `upload` lines in the log); a
+    paste of over 64 KiB; Prettier formatting a CRLF file; closing a Mood tab and then saving the
+    file from a Source tab (it formats); with more worktrees open than the server cap, a stopped
+    tab stays stopped until you type or click its status line; quitting Orca leaves no
+    `tsserver` or language server running (`pgrep -fl language-server`).
 
 ## First run in Orca
 
@@ -289,7 +299,8 @@ fails leaves a line there.
    Run it, allow the repo, and `let s: Int = "x"` is an error; Cmd+Click works; Cmd+S formats with
    swift-format.
 8. JSON, CSS, YAML: a trailing comma in `package.json`, `colr: red` in a `.css` file and an unknown
-   key in `.github/workflows/*.yml` each show a problem. In a Tailwind project, `class="bg-` offers
+   key in `.github/workflows/*.yml` (in a trusted repo, since the schema comes from the schema
+   store) each show a problem. In a Tailwind project, `class="bg-` offers
    completions.
 9. Switch Orca between light and dark: the tab, hover cards and completion list follow.
 10. Remove it: `orca plugin dev unload ~/Documents/projects/mood-editor`.
