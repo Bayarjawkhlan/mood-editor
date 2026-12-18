@@ -1,9 +1,12 @@
 # mood-editor
 
-An Orca plugin that gives Orca a real code editor: errors and warnings on each line, hover,
-go to definition, completion and format on save, through the language servers on your machine.
+An Orca plugin that gives Orca a real code editor: errors and warnings on each line, a Problems
+panel, hover, go to definition, find references, completion and format on save, through the
+language servers on your machine.
 
-**Status:** Phase 4 (TypeScript, JavaScript, Python with uv, Rust, TOML, Kotlin and Swift). See `docs/mood-editor-plan-review-design.md`
+**Status:** Phase 5 (TypeScript, JavaScript, Python with uv, Rust, TOML, Kotlin, Swift, JSON, CSS,
+SCSS, Less, HTML, YAML and Tailwind; Problems panel, status bar item, find references). There is no
+rename and there are no code actions or quick fixes. See `docs/mood-editor-plan-review-design.md`
 for the design decisions.
 
 ## What a Mood tab does
@@ -15,9 +18,19 @@ for the design decisions.
 - Kotlin errors from JetBrains' kotlin-lsp and Swift errors from sourcekit-lsp, both in a trusted
   repo. ktlint (Kotlin) and SwiftLint (Swift) run when the tab opens and each time the file is
   saved, trusted or not.
+- JSON, JSONC, CSS, SCSS, Less, HTML and YAML errors from `vscode-json-language-server`,
+  `vscode-css-language-server`, `vscode-html-language-server` (it checks the CSS and JavaScript
+  inside a page, not the markup) and `yaml-language-server`, which also fetches schemas from the
+  JSON Schema Store for files it recognises (GitHub workflows, compose files).
+- Tailwind class completion and hover in CSS, HTML, TypeScript and JavaScript files, in a trusted
+  repo that has a `tailwind.config.*` or `tailwindcss` in a `package.json`. Its suggestions join the
+  main server's in one list, and its lint findings show with the others.
 - An Xcode project without a `buildServer.json` gets a notice with the command that writes one.
 - While a server is still working, the status line says so (rust-analyzer: `indexing 40%`).
 - Hover cards, signature help, and completion with auto-imports.
+- Shift+F12 lists the references to the symbol at the cursor under the editor: each file, the line
+  number and the line's text, with the symbol marked. Clicking one moves to it, in this tab or in
+  its own tab (or a read-only peek outside the workspace). Escape or **Close** hides the list.
 - Cmd+Click or F12 goes to a definition. A file in the same workspace opens in its own tab at the
   definition; a file outside it (a global TypeScript lib, pyright's typeshed stubs, a crate in
   `~/.cargo/registry/src`, Rust's standard library, a Swift SDK interface, or a Kotlin library's
@@ -32,6 +45,28 @@ for the design decisions.
   or the language server.
 - When the file changes on disk while you type, both sets of changes are merged line by line;
   where they touch the same lines, your typing wins.
+- Each tab is highlighted from its first paint, before the language server answers, and its
+  overlays (peeks, hover cards, the completion list, the search panel, the references list) take
+  Orca's theme colours.
+
+## Problems panel and status bar
+
+The **Problems** panel in the right sidebar lists errors, warnings and info for the focused
+workspace, grouped by file with counts; **All workspaces** widens it. Clicking a problem opens its
+file at that line. It covers:
+
+- every file open in a Mood tab, from all of its servers and linters;
+- files a server reports on its own without a tab. Of the servers here only rust-analyzer does so:
+  in a trusted repo, cargo check (clippy) reports the whole workspace after each save.
+
+TypeScript, pyright and the rest report only open files. Asking them to check the whole project
+(tsserver's project-wide check, pyright's `workspace` diagnostic mode) costs minutes of CPU on a
+large repo, so the panel does not. A problem's file must be inside an Orca workspace to open.
+
+The status bar item shows the focused workspace's language servers (`TS ✓ · Py indexing ·
+Rust ✗`); hovering it lists each with its details, and pressing it restarts them. Orca has no
+command that opens a plugin's panel, so the item cannot open the Problems panel; the panel has its
+own restart button and says which servers are missing.
 
 ## How it works
 
@@ -46,6 +81,7 @@ The worker starts one language server per server root and language. For TypeScri
 the topmost folder with `pnpm-workspace.yaml`, a `tsconfig.json` or `package.json` workspaces,
 so a monorepo gets one server. For Python it is the uv workspace root (a `pyproject.toml` with
 `[tool.uv.workspace]`), else the nearest `pyproject.toml`, `pyrightconfig.json` or `setup.py`.
+JSON, CSS, HTML and YAML use the Orca workspace folder, and Tailwind the same root as TypeScript.
 For Rust it is the cargo workspace (`cargo locate-project --workspace`, run from the file's
 folder), else the nearest `Cargo.toml`; for TOML, the Orca workspace folder. For Kotlin it is the
 Gradle build: the topmost folder with `settings.gradle(.kts)`, else the nearest
@@ -70,6 +106,8 @@ kotlin-lsp and sourcekit-lsp do not start until you allow it: kotlin-lsp's Gradl
 build scripts (with import off it analyses nothing), SwiftPM compiles and runs `Package.swift`,
 and a `buildServer.json` names a program to start. Until then a Kotlin or Swift tab has
 highlighting, ktfmt or swift-format, and ktlint or SwiftLint, none of which runs the repo's code.
+The Tailwind server loads the project's Tailwind config and `tailwindcss` package, so it starts only
+in a trusted repo. The JSON, CSS, HTML and YAML servers run no project code.
 Run **Mood Editor: Ask again
 which repos may run their own tools** to be asked again.
 
@@ -91,6 +129,9 @@ file's own indentation instead of its default of two spaces.
 For TypeScript, the formatter comes from the config file nearest the file: `.oxfmtrc.json` or `oxfmt.config.*` for oxfmt,
 `biome.json(c)` for Biome, a Prettier config (or `prettier` in `package.json`) for Prettier. The
 binary must be in the project's `node_modules/.bin`. With no config, the language server formats.
+JSON, CSS, SCSS, Less, HTML and YAML follow the same rule: Prettier formats all of them, Biome
+JSON and CSS, and otherwise their language server does. Lockfiles (`package-lock.json`,
+`pnpm-lock.yaml`, `Cargo.lock` and the like) are never formatted.
 Mood tabs format when Orca saves them; other editors' saves are formatted through the
 `editor.save.before` hook when no Mood tab has the file open.
 
@@ -126,6 +167,9 @@ a login shell, so the worker adds nvm's default Node, `~/Library/pnpm/bin`, `~/.
 | Swift | Xcode (`xcrun sourcekit-lsp`, `xcrun swift-format`) |
 | SwiftLint | `brew install swiftlint` |
 | Xcode projects | `brew install xcode-build-server`, then `xcode-build-server config` in the project |
+| JSON, CSS, SCSS, Less, HTML | `npm i -g vscode-langservers-extracted` |
+| YAML | `npm i -g yaml-language-server` |
+| Tailwind | `npm i -g @tailwindcss/language-server` (with the project's `tailwindcss`; for Tailwind 4 without it, the server's bundled copy) |
 
 `typescript@6` is the fallback when a project has no `typescript` of its own; TypeScript 7 ships
 no `tsserver.js`.
