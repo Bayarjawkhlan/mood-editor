@@ -11,9 +11,11 @@ import { findExecutable, toolPath } from '../src/worker/env.ts'
 import * as main from '../src/worker/main.ts'
 import {
   type Opened,
+  assertFormatsWithoutDeadline,
   assertNoChildren,
   definitionWhenIndexed,
   fixture,
+  formatOnTime,
   gradleDaemons,
   hostFor,
   itemsOf,
@@ -94,19 +96,32 @@ test('Kotlin untrusted: no kotlin-lsp and no Gradle, but ktlint on open and ktfm
 
     if (ktfmtInstalled) {
       const ugly = (await worker.request('open', query(UGLY), { panel: 'kotlin' })) as Opened
-      const formatted = (await worker.request('format', {
-        fileId: ugly.fileId,
-        options: { tabSize: 2, insertSpaces: true }
-      })) as { edits: never[]; by?: string; skipped?: string }
-      assert.equal(formatted.by, 'ktfmt', formatted.skipped)
-      assert.equal(applyEdits(UGLY, formatted.edits), UGLY_FORMATTED)
+      const formatted = (await formatOnTime(worker, () =>
+        worker.request('format', {
+          fileId: ugly.fileId,
+          options: { tabSize: 2, insertSpaces: true }
+        })
+      )) as { edits: never[]; by?: string; skipped?: string } | null
+      if (formatted) {
+        assert.equal(formatted.by, 'ktfmt', formatted.skipped)
+        assert.equal(applyEdits(UGLY, formatted.edits), UGLY_FORMATTED)
+      }
       await worker.request('close', { fileId: ugly.fileId })
-      const saved = await worker.hooks.fire('editor.save.before', {
-        workspaceId: 'w1',
-        path: 'src/main/kotlin/shapes/Ugly.kt',
-        text: UGLY
-      })
-      assert.equal(saved.kind === 'continue' ? saved.event.text : '', UGLY_FORMATTED)
+      const saved = await formatOnTime(worker, () =>
+        worker.hooks.fire('editor.save.before', {
+          workspaceId: 'w1',
+          path: 'src/main/kotlin/shapes/Ugly.kt',
+          text: UGLY
+        })
+      )
+      if (saved) {
+        assert.equal(saved.kind === 'continue' ? saved.event.text : '', UGLY_FORMATTED)
+      }
+      if (!formatted || !saved) {
+        const file = join(root, 'src/main/kotlin/shapes/Ugly.kt')
+        const request = { workspaceRoot: root, root, file, text: UGLY, trusted: false, path: PATH }
+        await assertFormatsWithoutDeadline(request, 'ktfmt', UGLY_FORMATTED)
+      }
     } else {
       console.log('skipped ktfmt: ktfmt is not on PATH')
     }

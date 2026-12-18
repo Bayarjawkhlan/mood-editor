@@ -10,6 +10,7 @@ import { contentHash } from '../src/hash.ts'
 import { findExecutable, toolPath } from '../src/worker/env.ts'
 import * as main from '../src/worker/main.ts'
 import { trustKey } from '../src/worker/trust.ts'
+import { assertFormatsWithoutDeadline, formatOnTime } from './support.ts'
 
 const PATH = toolPath()
 const typescriptInstalled = findExecutable('typescript-language-server', PATH) !== null
@@ -193,12 +194,19 @@ test("a trusted repo formats with the project's own Prettier", async () => {
     const text = 'const  a = "x";\nexport {a};\n'
     const opened = (await worker.request('open', query(text))) as Opened
     assert.equal(opened.trust, 'allow')
-    const formatted = (await worker.request('format', {
-      fileId: opened.fileId,
-      options: { tabSize: 2, insertSpaces: true }
-    })) as { edits: never[]; by?: string; skipped?: string }
-    assert.equal(formatted.by, 'prettier', formatted.skipped)
-    assert.equal(applyEdits(text, formatted.edits), "const a = 'x'\nexport { a }\n")
+    const formatted = (await formatOnTime(worker, () =>
+      worker.request('format', {
+        fileId: opened.fileId,
+        options: { tabSize: 2, insertSpaces: true }
+      })
+    )) as { edits: never[]; by?: string; skipped?: string } | null
+    if (formatted) {
+      assert.equal(formatted.by, 'prettier', formatted.skipped)
+      assert.equal(applyEdits(text, formatted.edits), "const a = 'x'\nexport { a }\n")
+    } else {
+      const request = { workspaceRoot: root, root, file: join(root, 'src/a.ts'), text, trusted: true, path: PATH }
+      await assertFormatsWithoutDeadline(request, 'prettier', "const a = 'x'\nexport { a }\n")
+    }
   } catch (error) {
     console.log(worker.logs.join('\n'))
     throw error

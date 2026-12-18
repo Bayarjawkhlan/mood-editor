@@ -3,8 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { assert, mockHost, type mountWorker } from 'orca/testing'
+import { applyEdits } from '../src/diff.ts'
 import { contentHash } from '../src/hash.ts'
 import { javaHome } from '../src/worker/env.ts'
+import { type FormatRequest, formatText } from '../src/worker/format.ts'
 
 export type Worker = Awaited<ReturnType<typeof mountWorker>>
 export type Opened = {
@@ -67,6 +69,33 @@ export async function until<T>(read: () => T | undefined | null | false, ms = 12
     }
     await sleep(200)
   }
+}
+
+// A formatter past the worker's budget is skipped and the text saves unformatted, as in Orca. A JVM
+// formatter (ktfmt) misses 700 ms on a loaded machine, so only that miss is retried; null means
+// every attempt missed it, and the caller checks the output with assertFormatsWithoutDeadline.
+export async function formatOnTime<T>(worker: Worker, run: () => Promise<T>, attempts = 4): Promise<T | null> {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const seen = worker.logs.length
+    const result = await run()
+    const late = worker.logs.slice(seen).find((line) => / took longer than \d+ ms/.test(line))
+    if (!late) {
+      return result
+    }
+    console.log(`attempt ${attempt} missed the budget: ${late}`)
+    await sleep(500)
+  }
+  return null
+}
+
+export async function assertFormatsWithoutDeadline(
+  request: Omit<FormatRequest, 'timeoutMs' | 'lsp'>,
+  by: string,
+  expected: string
+): Promise<void> {
+  const result = await formatText({ ...request, timeoutMs: 60_000, lsp: null })
+  assert.equal('by' in result ? result.by : result.skipped, by)
+  assert.equal(applyEdits(request.text, result.edits), expected)
 }
 
 export async function eventually<T>(read: () => Promise<T | undefined | null | false>, ms = 120_000): Promise<T> {

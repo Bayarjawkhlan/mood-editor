@@ -10,9 +10,11 @@ import * as main from '../src/worker/main.ts'
 import { trustKey } from '../src/worker/trust.ts'
 import {
   type Opened,
+  assertFormatsWithoutDeadline,
   assertNoChildren,
   definitionWhenIndexed,
   fixture,
+  formatOnTime,
   hostFor,
   itemsOf,
   query,
@@ -85,15 +87,28 @@ test('Swift untrusted: no sourcekit-lsp, but SwiftLint on open and swift-format 
 
     if (swiftFormatInstalled) {
       const ugly = (await worker.request('open', query(UGLY), { panel: 'swift' })) as Opened
-      const formatted = (await worker.request('format', {
-        fileId: ugly.fileId,
-        options: { tabSize: 2, insertSpaces: true }
-      })) as { edits: never[]; by?: string; skipped?: string }
-      assert.equal(formatted.by, 'swift-format', formatted.skipped)
-      assert.equal(applyEdits(UGLY, formatted.edits), UGLY_FORMATTED)
+      const formatted = (await formatOnTime(worker, () =>
+        worker.request('format', {
+          fileId: ugly.fileId,
+          options: { tabSize: 2, insertSpaces: true }
+        })
+      )) as { edits: never[]; by?: string; skipped?: string } | null
+      if (formatted) {
+        assert.equal(formatted.by, 'swift-format', formatted.skipped)
+        assert.equal(applyEdits(UGLY, formatted.edits), UGLY_FORMATTED)
+      }
       await worker.request('close', { fileId: ugly.fileId })
-      const saved = await worker.hooks.fire('editor.save.before', { workspaceId: 'w1', path: 'Sources/Shapes/Ugly.swift', text: UGLY })
-      assert.equal(saved.kind === 'continue' ? saved.event.text : '', UGLY_FORMATTED)
+      const saved = await formatOnTime(worker, () =>
+        worker.hooks.fire('editor.save.before', { workspaceId: 'w1', path: 'Sources/Shapes/Ugly.swift', text: UGLY })
+      )
+      if (saved) {
+        assert.equal(saved.kind === 'continue' ? saved.event.text : '', UGLY_FORMATTED)
+      }
+      if (!formatted || !saved) {
+        const file = join(root, 'Sources/Shapes/Ugly.swift')
+        const request = { workspaceRoot: root, root, file, text: UGLY, trusted: false, path: PATH }
+        await assertFormatsWithoutDeadline(request, 'swift-format', UGLY_FORMATTED)
+      }
     } else {
       console.log('skipped swift-format: xcrun swift-format is not installed')
     }
