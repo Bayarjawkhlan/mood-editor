@@ -5,8 +5,7 @@ import {
   foldGutter,
   foldKeymap,
   indentOnInput,
-  indentUnit,
-  syntaxHighlighting
+  indentUnit
 } from '@codemirror/language'
 import { highlightSelectionMatches, searchKeymap } from '@codemirror/search'
 import { Annotation, Compartment, EditorState, type Text, type Transaction } from '@codemirror/state'
@@ -22,12 +21,12 @@ import {
   lineNumbers,
   rectangularSelection
 } from '@codemirror/view'
-import { classHighlighter } from '@lezer/highlight'
 import type { TextEdit } from '../diff.ts'
 import { merge3 } from '../merge.ts'
 import type { OpenResult, Position, Range, ReferenceItem, ReferencesResult, ServerFeatures, ServerState, TextChange } from '../protocol.ts'
 import { hideBar, showBar, showSingleFile } from './bars.ts'
 import { Bridge } from './bridge.ts'
+import { codeColors } from './code-colors.ts'
 import { mapStoredDiagnostics, setClient, setDiagnostics } from './language/client.ts'
 import { completionFeatures } from './language/completion-extension.tsx'
 import { languageFeatures, languageKeymap, showMessage } from './language/extensions.tsx'
@@ -89,12 +88,15 @@ const view = new EditorView({
       dropCursor(),
       EditorState.allowMultipleSelections.of(true),
       indentOnInput(),
-      syntaxHighlighting(classHighlighter),
+      codeColors,
       bracketMatching(),
       closeBrackets(),
       rectangularSelection(),
       crosshairCursor(),
       highlightActiveLine(),
+      EditorView.editorAttributes.of((current) =>
+        current.state.selection.ranges.some((range) => !range.empty) ? { class: 'has-selection' } : null
+      ),
       highlightSelectionMatches(),
       language.of(syntaxFor(entryLanguage())),
       features.of(completionFeatures({ path: '', project: '', documents: () => [] })),

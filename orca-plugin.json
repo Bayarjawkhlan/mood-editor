@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mood-editor",
   "name": "Mood Editor",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A code editor with language servers: errors on each line, a Problems panel, hover, go to definition, find references, completion and format on save.",
   "engines": {
     "orca": ">=1.4.257"

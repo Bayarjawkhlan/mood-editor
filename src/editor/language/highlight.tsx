@@ -1,7 +1,8 @@
 import { javascriptLanguage, jsxLanguage, tsxLanguage, typescriptLanguage } from '@codemirror/lang-javascript'
 import { pythonLanguage } from '@codemirror/lang-python'
 import { rustLanguage } from '@codemirror/lang-rust'
-import { classHighlighter, highlightCode } from '@lezer/highlight'
+import { highlightCode } from '@lezer/highlight'
+import { codeHighlighters } from '../code-colors.ts'
 import { kotlinLanguage, swiftLanguage } from '../syntax.ts'
 import type { ReactNode } from 'react'
 
@@ -34,7 +35,7 @@ export const highlightLines = (value: string, language: string): Array<ReactNode
   highlightCode(
     code,
     parser.parse(code),
-    classHighlighter,
+    codeHighlighters,
     (text, classes) => {
       const line = lines[lines.length - 1]
       line.push(

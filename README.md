@@ -81,9 +81,12 @@ neither way needs `pnpm install` or a build.
   or the language server.
 - When the file changes on disk while you type, both sets of changes are merged line by line;
   where they touch the same lines, your typing wins.
+- Code colours are the [Ocean theme](https://github.com/Bayarjawkhlan/orca-ocean-theme)'s, dark and
+  light, with brackets coloured by depth (not in TOML, Kotlin or Swift). They stay Ocean's under
+  another Orca theme, because Orca gives a plugin editor the app's colours but not the code colours.
 - Each tab is highlighted from its first paint, before the language server answers, and its
   overlays (peeks, hover cards, the completion list, the search panel, the references list) take
-  Orca's theme colours.
+  Orca's app colours.
 
 ## Problems panel and status bar
 

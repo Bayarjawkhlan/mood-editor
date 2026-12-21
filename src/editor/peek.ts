@@ -1,8 +1,7 @@
-import { syntaxHighlighting } from '@codemirror/language'
 import { EditorState } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers } from '@codemirror/view'
-import { classHighlighter } from '@lezer/highlight'
 import type { NavigateResult } from '../protocol.ts'
+import { codeColors } from './code-colors.ts'
 import { languageIdOf } from './language/protocol.ts'
 import { syntaxFor } from './syntax.ts'
 
@@ -53,7 +52,7 @@ export function showPeek(peek: Peek, onClose: () => void): void {
       extensions: [
         EditorState.readOnly.of(true),
         lineNumbers({ formatNumber: (line) => String(line + peek.firstLine) }),
-        syntaxHighlighting(classHighlighter),
+        codeColors,
         syntaxFor(languageIdOf(peek.path)),
         keymap.of([{ key: 'Escape', run: () => (done(), true) }])
       ]

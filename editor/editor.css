@@ -15,9 +15,11 @@
   --mood-primary-fg: var(--orca-primary-foreground, #fff);
   --mood-danger: var(--orca-destructive, #e5534b);
   --mood-ring: var(--orca-ring, var(--mood-primary));
+  --code-bg: #282c34;
 }
 
 html.light {
+  --code-bg: #fafafa;
   color-scheme: light;
 }
 
@@ -29,7 +31,7 @@ html,
 body {
   height: 100%;
   margin: 0;
-  background: var(--mood-bg);
+  background: var(--code-bg);
   color: var(--mood-fg);
 }
 
@@ -219,20 +221,28 @@ body {
   cursor: pointer;
 }
 
+/* The code colours of the Ocean theme (github.com/Bayarjawkhlan/orca-ocean-theme, themes/ocean.json
+   and ocean-light.json). Orca gives a frame its app colours only, so a change there is copied here. */
 .cm-editor {
-  --tok-keyword: #c586c0;
-  --tok-control: #c586c0;
-  --tok-type: #4ec9b0;
-  --tok-function: #dcdcaa;
-  --tok-variable: #9cdcfe;
-  --tok-property: #9cdcfe;
-  --tok-string: #ce9178;
-  --tok-number: #b5cea8;
-  --tok-comment: #6a9955;
-  --tok-operator: #d4d4d4;
-  --tok-constant: #569cd6;
-  --tok-tag: #569cd6;
-  --tok-attribute: #9cdcfe;
+  --tok-plain: #abb2bf;
+  --tok-keyword: #d55fde;
+  --tok-type: #e5c07b;
+  --tok-function: #61afef;
+  --tok-variable: #ef596f;
+  --tok-property: #ef596f;
+  --tok-string: #89ca78;
+  --tok-regexp: #ef596f;
+  --tok-escape: #2bbac5;
+  --tok-constant: #d19a66;
+  --tok-comment: #7f848e;
+  --tok-operator: #2bbac5;
+  --tok-tag: #ef596f;
+  --tok-attribute: #d19a66;
+  --tok-invalid: #f44747;
+  --bracket-0: #ffd700;
+  --bracket-1: #da70d6;
+  --bracket-2: #179fff;
+  --code-selection: #67769660;
   --code-error: #f14c4c;
   --code-warning: #cca700;
   --code-info: #3794ff;
@@ -240,28 +250,34 @@ body {
   --code-variable: var(--tok-variable);
   --code-type: var(--tok-type);
   --code-keyword: var(--tok-keyword);
-  --code-number: var(--tok-number);
+  --code-number: var(--tok-constant);
   --muted-foreground: var(--mood-muted);
   --font-sans: var(--orca-font-sans, system-ui, -apple-system, sans-serif);
   --font-mono: var(--mood-font, ui-monospace, Menlo, monospace);
-  color: var(--mood-fg);
-  background: var(--mood-bg);
+  color: var(--tok-plain);
+  background: var(--code-bg);
 }
 
 html.light .cm-editor {
-  --tok-keyword: #af00db;
-  --tok-control: #af00db;
-  --tok-type: #267f99;
-  --tok-function: #795e26;
-  --tok-variable: #001080;
-  --tok-property: #001080;
-  --tok-string: #a31515;
-  --tok-number: #098658;
-  --tok-comment: #008000;
-  --tok-operator: #000000;
-  --tok-constant: #0000ff;
-  --tok-tag: #800000;
-  --tok-attribute: #e50000;
+  --tok-plain: #383a42;
+  --tok-keyword: #a626a4;
+  --tok-type: #8a6200;
+  --tok-function: #2b66d9;
+  --tok-variable: #c92c48;
+  --tok-property: #c92c48;
+  --tok-string: #3a7d30;
+  --tok-regexp: #c92c48;
+  --tok-escape: #00747f;
+  --tok-constant: #ad4f0d;
+  --tok-comment: #757a84;
+  --tok-operator: #00747f;
+  --tok-tag: #c92c48;
+  --tok-attribute: #ad4f0d;
+  --tok-invalid: #d11f1f;
+  --bracket-0: #0431fa;
+  --bracket-1: #319331;
+  --bracket-2: #7b3814;
+  --code-selection: #2b66d92e;
   --code-error: #e51400;
   --code-warning: #bf8803;
   --code-info: #1a85ff;
@@ -276,7 +292,7 @@ html.light .cm-editor {
 }
 
 .cm-editor .cm-gutters {
-  background: var(--mood-bg);
+  background: var(--code-bg);
   border-right: none;
   color: var(--mood-muted);
 }
@@ -323,19 +339,28 @@ html.light .cm-editor {
   background: color-mix(in srgb, var(--mood-primary) 25%, transparent);
 }
 
-.cm-editor .cm-activeLine,
+.cm-editor .cm-activeLine {
+  background: var(--mood-hover);
+}
+
+/* CodeMirror paints the selection under the line, so an opaque active line would hide it. */
+.cm-editor.has-selection .cm-activeLine {
+  background: transparent;
+}
+
 .cm-editor .cm-activeLineGutter {
-  background: color-mix(in srgb, var(--mood-fg) 5%, transparent);
+  background: transparent;
+  color: var(--mood-fg);
 }
 
 .cm-editor .cm-cursor {
-  border-left-color: var(--mood-fg);
+  border-left-color: var(--mood-ring);
 }
 
 .cm-editor.cm-focused .cm-selectionBackground,
 .cm-editor .cm-selectionBackground,
 .cm-editor ::selection {
-  background: color-mix(in srgb, var(--mood-primary) 35%, transparent) !important;
+  background: var(--code-selection) !important;
 }
 
 .cm-tooltip {
@@ -350,21 +375,28 @@ html.light .cm-editor {
   color: var(--mood-hover-fg) !important;
 }
 
+.tok-plain { color: var(--tok-plain); }
 .tok-keyword { color: var(--tok-keyword); }
-.tok-controlKeyword, .tok-moduleKeyword, .tok-definitionKeyword { color: var(--tok-control); }
-.tok-typeName, .tok-className, .tok-namespace { color: var(--tok-type); }
-.tok-variableName { color: var(--tok-variable); }
-.tok-variableName.tok-definition { color: var(--tok-variable); }
-.tok-propertyName { color: var(--tok-property); }
+.tok-type { color: var(--tok-type); }
 .tok-function { color: var(--tok-function); }
-.tok-string, .tok-string2 { color: var(--tok-string); }
-.tok-number { color: var(--tok-number); }
-.tok-bool, .tok-null, .tok-atom, .tok-self { color: var(--tok-constant); }
-.tok-comment { color: var(--tok-comment); font-style: italic; }
-.tok-operator, .tok-punctuation { color: var(--tok-operator); }
-.tok-tagName { color: var(--tok-tag); }
-.tok-attributeName { color: var(--tok-attribute); }
-.tok-invalid { color: #f44747; }
+.tok-variable { color: var(--tok-variable); }
+.tok-property { color: var(--tok-property); }
+.tok-string { color: var(--tok-string); }
+.tok-regexp { color: var(--tok-regexp); }
+.tok-escape { color: var(--tok-escape); }
+.tok-constant { color: var(--tok-constant); }
+.tok-comment { color: var(--tok-comment); }
+.tok-operator { color: var(--tok-operator); }
+.tok-tag { color: var(--tok-tag); }
+.tok-attribute { color: var(--tok-attribute); }
+.tok-invalid { color: var(--tok-invalid); }
+
+/* These sit around or inside a token span, whichever the editor nests first. */
+.code-type, .code-type * { color: var(--tok-type); }
+.code-operator, .code-operator * { color: var(--tok-operator); }
+.code-bracket-0, .code-bracket-0 * { color: var(--bracket-0); }
+.code-bracket-1, .code-bracket-1 * { color: var(--bracket-1); }
+.code-bracket-2, .code-bracket-2 * { color: var(--bracket-2); }
 
 .lsp-hover-card,
 .lsp-signature-card {
