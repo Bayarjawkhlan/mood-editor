@@ -27,7 +27,7 @@ Run it once without `--approve`: Orca stops with `approval_required`, lists the 
 asks for (it runs its own worker and opens files in your workspaces) and prints the command again
 with the fingerprint, which is bound to this version and its files. Orca installs the newest
 `vX.Y.Z` tag, or else the default branch; add `@<tag-or-branch>` after the repository
-(`Bayarjawkhlan/mood-editor@v1`) to pick another. `orca plugin update` keeps it current.
+(`Bayarjawkhlan/mood-editor@main`) to pick another. `orca plugin update` keeps it current.
 
 From a folder, for development:
 
@@ -176,12 +176,14 @@ file's own indentation instead of its default of two spaces.
 For TypeScript, the formatter comes from the config file nearest the file: `.oxfmtrc.json` or `oxfmt.config.*` for oxfmt,
 `biome.json(c)` for Biome, a Prettier config (or `prettier` in `package.json`) for Prettier. The
 binary must be in the project's `node_modules/.bin`. With no config, the language server formats.
-JSON, CSS, SCSS, Less, HTML and YAML follow the same rule: Prettier formats all of them, Biome
-JSON and CSS, and otherwise their language server does. Lockfiles (`package-lock.json`,
+JSON, CSS, SCSS, Less, HTML and YAML follow the same rule: oxfmt and Prettier format all of them,
+Biome JSON and CSS, and otherwise their language server does. Lockfiles (`package-lock.json`,
 `pnpm-lock.yaml`, `Cargo.lock` and the like) are never formatted.
 Mood tabs format when Orca saves them; other editors' saves are formatted through the
 `editor.save.before` hook when no Mood tab has the file open. A Mood tab tells the worker when it
 closes; one that has not checked in for 45 s no longer counts as open.
+Only a Mood tab can ask for trust, so the first Source save that skips the project's formatter in a
+repo you have not answered for shows a desktop notification saying so; the log names every one.
 
 ## Settings and commands
 

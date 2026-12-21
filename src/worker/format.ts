@@ -26,7 +26,7 @@ const SCRIPT_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs',
 
 const JSON_EXTENSIONS = ['.json', '.jsonc']
 
-const PRETTIER_EXTENSIONS = [...SCRIPT_EXTENSIONS, ...JSON_EXTENSIONS, '.css', '.scss', '.less', '.html', '.htm', '.yaml', '.yml']
+const WEB_EXTENSIONS = [...SCRIPT_EXTENSIONS, ...JSON_EXTENSIONS, '.css', '.scss', '.less', '.html', '.htm', '.yaml', '.yml']
 
 // Package managers write these; a formatter would only fight them.
 const LOCKFILES = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lock|composer\.lock|Cargo\.lock|deno\.lock)$/
@@ -35,7 +35,7 @@ const CONFIGS: { kind: ScriptFormatter; files: string[]; extensions: string[] }[
   {
     kind: 'oxfmt',
     files: ['.oxfmtrc.json', '.oxfmtrc.jsonc', 'oxfmt.config.ts', 'oxfmt.config.mts', 'oxfmt.config.js', 'oxfmt.config.mjs'],
-    extensions: SCRIPT_EXTENSIONS
+    extensions: WEB_EXTENSIONS
   },
   { kind: 'biome', files: ['biome.json', 'biome.jsonc'], extensions: [...SCRIPT_EXTENSIONS, ...JSON_EXTENSIONS, '.css'] },
   {
@@ -60,7 +60,7 @@ const CONFIGS: { kind: ScriptFormatter; files: string[]; extensions: string[] }[
       'prettier.config.mts',
       'prettier.config.cts'
     ],
-    extensions: PRETTIER_EXTENSIONS
+    extensions: WEB_EXTENSIONS
   }
 ]
 
@@ -223,6 +223,10 @@ export async function formatText(request: FormatRequest): Promise<FormatResult> 
   }
   const edits = await request.lsp()
   return { edits: edits ?? [], by: 'language server' }
+}
+
+export function formatterAwaitingTrust(root: string, file: string): ProjectFormatter['kind'] | null {
+  return LOCKFILES.test(file) ? null : (projectFormatter(root, file)?.kind ?? null)
 }
 
 function chooseFormatter(request: FormatRequest): ProjectFormatter | null {

@@ -133,15 +133,16 @@ test('Tailwind joins CSS, HTML and TSX files only in a trusted project that uses
   assert.deepEqual(ids(extrasFor(context(root, join(root, 'deploy.yaml'), true))), [])
 })
 
-test('Prettier formats JSON, CSS, HTML and YAML; Biome JSON and CSS; lockfiles are left alone', async () => {
-  const root = fixture('mood-fmt-', { '.prettierrc': '{}', 'web/biome.json': '{}' })
-  for (const name of ['prettier', 'biome']) {
+test('oxfmt and Prettier format JSON, CSS, HTML and YAML; Biome JSON and CSS; lockfiles are left alone', async () => {
+  const root = fixture('mood-fmt-', { '.prettierrc': '{}', 'web/biome.json': '{}', 'ox/.oxfmtrc.json': '{}' })
+  for (const name of ['prettier', 'biome', 'oxfmt']) {
     mkdirSync(join(root, 'node_modules/.bin'), { recursive: true })
     writeFileSync(join(root, 'node_modules/.bin', name), '#!/bin/sh\ncat\n')
     chmodSync(join(root, 'node_modules/.bin', name), 0o755)
   }
   for (const file of ['a.json', 'a.css', 'a.scss', 'a.html', 'a.yaml', 'a.yml']) {
     assert.equal(projectFormatter(root, join(root, file))?.kind, 'prettier', file)
+    assert.equal(projectFormatter(root, join(root, 'ox', file))?.kind, 'oxfmt', file)
   }
   assert.equal(projectFormatter(root, join(root, 'web/a.json'))?.kind, 'biome')
   assert.equal(projectFormatter(root, join(root, 'web/a.yaml'))?.kind, 'prettier', 'Biome does not format YAML')

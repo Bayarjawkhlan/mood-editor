@@ -1,13 +1,13 @@
 import type { OrcaWorkerApi, PanelCaller } from 'orca/worker'
 import { realpath, stat } from 'node:fs/promises'
-import { isAbsolute, join, relative } from 'node:path'
+import { basename, isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { type TextEdit, applyEdits } from '../diff.ts'
 import { contentHash } from '../hash.ts'
 import type { LspMethod, NavigateResult, OpenResult, Range, SingleFileReason } from '../protocol.ts'
 import { assertFits, capCompletions, typedPrefix } from './answers.ts'
 import { toolPath, withExtraPath } from './env.ts'
-import { detectIndent, formatText } from './format.ts'
+import { detectIndent, formatText, formatterAwaitingTrust } from './format.ts'
 import { NavigationIntents } from './intents.ts'
 import { parseJarUri, readZipEntry } from './jar.ts'
 import { locate, sameContent } from './locate.ts'
@@ -407,6 +407,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  const notified = new Set<string>()
+
+  // Not awaited: a slow notification would use up the save's own budget.
+  const reportUntrustedSave = (root: string, file: string, key: string, unanswered: boolean) => {
+    const formatter = formatterAwaitingTrust(root, file)
+    if (!formatter) {
+      return
+    }
+    log(`save hook: ${file} saved without ${formatter}; ${key} is not trusted`)
+    if (!unanswered || notified.has(key)) {
+      return
+    }
+    notified.add(key)
+    orca.host
+      .call('notifications.show', {
+        title: `${basename(file)} was saved without ${formatter}`,
+        body: `To format on save in ${basename(root)}, switch the file from Source to Mood Editor and choose Allow.`
+      })
+      .catch((error: Error) => log(`notification: ${error.message}`))
+  }
+
   // Source tabs only: a Mood tab formats itself before it saves, so its paths pass through.
   orca.hooks.on('editor.save.before', async (event, next) => {
     const started = Date.now()
@@ -427,7 +448,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         return
       }
       const root = match.def.root(workspace.path, absolute)
-      const trusted = (await trust.get(trustKey(root))) === 'allow'
+      const key = trustKey(root)
+      const answer = await trust.get(key)
+      const trusted = answer === 'allow'
+      if (!trusted) {
+        reportUntrustedSave(root, absolute, key, answer === null)
+      }
       const remaining = () => Math.max(100, HOOK_FORMAT_MS - (Date.now() - started))
       const result = await formatText({
         workspaceRoot: workspace.path,
@@ -465,6 +491,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('resetTrust', async () => {
     await trust.clear()
+    notified.clear()
     for (const key of current.trustKeys()) {
       current.retrust(key, false)
       orca.panels.post('trusted', { trustKey: key, trust: 'ask' })
